@@ -381,7 +381,13 @@ def main():
             stem = Path(rep["predictions_path"]).stem
             csv_out = out_dir / f"{stem}_official.csv"
             subprocess.run(
-                [sys.executable, "pinpoint-dataset/evaluate.py", "--results", rep["predictions_path"], "--output", str(csv_out)],
+                [
+                    sys.executable,
+                    "pinpoint-dataset/evaluate.py",
+                    "--results", rep["predictions_path"],
+                    "--ground_truth", args.parquet,
+                    "--output", str(csv_out),
+                ],
                 check=True,
             )
 
