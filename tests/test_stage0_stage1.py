@@ -14,6 +14,7 @@ from training.datasets import Query, RetrievalData
 from training.encode_parallel import shard_dict
 from training.evaluate import evaluate_predictions
 from training.train_stage1 import train_stage1
+from training.train_stage1_qwen3 import fp32_infonce_loss, grad_cache_step
 
 
 class _MockVisionModel(nn.Module):
@@ -220,3 +221,36 @@ def test_qwen3_retriever_official_prompt_mrl_and_embedding_cache(tmp_path):
     loaded = EmbeddingCache(tmp_path / "e_merged")
     assert loaded.ids == g_ids
     assert torch.allclose(loaded.embeddings, g_emb, atol=1e-5)
+
+
+def test_fp32_infonce_and_grad_cache_equivalence():
+    torch.manual_seed(0)
+    q_x = torch.randn(4, 6)
+    t_x = torch.randn(6, 6)
+    pos = torch.zeros(4, 6, dtype=torch.bool)
+    for i in range(4):
+        pos[i, i] = True
+
+    # fp16 input must stay finite in fp32_infonce_loss even at low temperature
+    loss16 = fp32_infonce_loss(q_x.half(), t_x.half(), pos, temperature=0.05)
+    assert loss16.dtype == torch.float32 and torch.isfinite(loss16)
+
+    # GradCache must match full-batch backward gradients
+    lin_ref = nn.Linear(6, 8)
+    lin_gc = nn.Linear(6, 8)
+    lin_gc.load_state_dict(lin_ref.state_dict())
+
+    loss_ref = fp32_infonce_loss(lin_ref(q_x), lin_ref(t_x), pos, temperature=0.07)
+    loss_ref.backward()
+
+    loss_gc = grad_cache_step(
+        lambda xs: lin_gc(torch.stack(xs)),
+        lambda xs: lin_gc(torch.stack(xs)),
+        list(q_x),
+        list(t_x),
+        pos,
+        temperature=0.07,
+        micro_batch=2,
+    )
+    assert abs(loss_gc - float(loss_ref.detach())) < 1e-5
+    assert torch.allclose(lin_ref.weight.grad, lin_gc.weight.grad, atol=1e-5)
