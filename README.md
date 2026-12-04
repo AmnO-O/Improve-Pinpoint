@@ -1,11 +1,21 @@
-# Photo-Asset-Finder
+# Improve-Pinpoint
 
-Composed Image Retrieval (CIR) system built around a modular **Retrieve → Rerank → Score Fusion** pipeline.
+Composed Image Retrieval (CIR) system built around a modular **Retrieve → Rerank → Score Fusion** pipeline, using **CIRR** for training/validation and **PinPoint** strictly for evaluation.
+
+## Current Status
+
+| Component | Status | Notes |
+| :--- | :---: | :--- |
+| **Stage 0 (`ml/indexer.py`)** | Ready | Offline `pooler_output [N, 1024]` cache (`fp16`) + on-the-fly `visual_projection` |
+| **Stage 1 (`ml/retriever.py`, `training/train_stage1.py`)** | Ready | `BGERetriever` (`BAAI/BGE-VL-large`), `MultiImageFusion`, `VectorSearch`, AMP + Warmup/Cosine |
+| **Evaluation (`training/evaluate.py`, `pinpoint-dataset/evaluate.py`)** | Ready | CIRR (`Recall@K`, `SubsetRecall@K`) & PinPoint (`mAP@10`, `NegRecall@10`, `ling_sens`) |
+| **Stage 2 (`ml/reranker.py`, `training/train_stage2.py`)** | Planned | Placeholder file only; not implemented yet |
+| **Web App (`backend/`, `frontend/`)** | Planned | Empty skeleton only; web server/UI is not runnable yet |
 
 ## Project Structure
 
 ```text
-Photo-Asset-Finder/
+Improve-Pinpoint/
 ├── ml/                        # Shared core for training & inference
 │   ├── config.py              # ModelConfig, IndexerConfig, TrainStage1Config, PipelineConfig
 │   ├── indexer.py             # Stage 0: PoolerCache [N, 1024] & on-the-fly visual_projection
@@ -18,12 +28,13 @@ Photo-Asset-Finder/
 │   ├── train_stage2.py        # Stage 2 trainer (planned)
 │   ├── evaluate.py            # Recall@K, mAP@K, Hit@K, SubsetRecall@K
 │   └── requirements-train.txt
+├── pinpoint-dataset/          # Official PinPoint benchmark metadata, baselines & evaluate.py
 ├── notebooks/                 # Kaggle training notebooks
 │   └── kaggle_stage0_stage1.ipynb
 ├── tests/                     # Unit tests
 │   └── test_stage0_stage1.py
-├── backend/                   # FastAPI server (planned)
-├── frontend/                  # Web UI (planned)
+├── backend/                   # FastAPI server (planned — not implemented yet)
+├── frontend/                  # Web UI (planned — not implemented yet)
 └── checkpoints/               # Saved weights & caches (gitignored)
 ```
 
@@ -57,13 +68,19 @@ flowchart LR
 
 ## Quick Start
 
-### Local Unit Tests
+### 1. Local Unit Tests
 ```bash
 pip install -r training/requirements-train.txt
 python -m pytest -v tests/test_stage0_stage1.py
 ```
 
-### Train & Evaluate on Kaggle
+### 2. Train & Evaluate on Kaggle (Stage 0 & Stage 1)
 1. Upload or import `notebooks/kaggle_stage0_stage1.ipynb` on Kaggle.
 2. Enable **Internet** and **GPU T4**, and attach the **CIRR** dataset as Input.
-3. Run all cells to clone this repo, build the Stage 0 pooler cache, run zero-shot baseline evaluation, fine-tune Stage 1, and compare before/after metrics.
+3. Run all cells to clone `Improve-Pinpoint`, build the Stage 0 pooler cache, run zero-shot baseline evaluation, fine-tune Stage 1, and compare before/after metrics.
+
+### 3. Official PinPoint Evaluation
+After generating predictions in PinPoint JSON format (`save_pinpoint_json` in `ml/pipeline.py`):
+```bash
+python pinpoint-dataset/evaluate.py --results your_results.json --output metrics.csv
+```
