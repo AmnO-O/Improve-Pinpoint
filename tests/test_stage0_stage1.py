@@ -6,11 +6,12 @@ from torch import nn
 from torch.nn import functional as F
 
 from ml.config import TrainStage1Config
-from ml.indexer import PoolerCache, build_pooler_cache
+from ml.indexer import PoolerCache, build_pooler_cache, merge_pooler_shards
 from ml.pipeline import retrieve_top_c
 from ml.retriever import BGERetriever, MultiImageFusion, VectorSearch
 from training.benchmark_stage1_pinpoint import last_token_pool, signature_to_url
 from training.datasets import Query, RetrievalData
+from training.encode_parallel import shard_dict
 from training.evaluate import evaluate_predictions
 from training.train_stage1 import train_stage1
 
@@ -150,3 +151,23 @@ def test_last_token_pool_left_and_right_padding():
     right_mask = torch.tensor([[1, 1, 0], [1, 0, 0]])
     assert torch.allclose(last_token_pool(hidden, right_mask), torch.tensor([[3.0, 4.0], [7.0, 8.0]]))
     assert signature_to_url("afd9ded10f1efd368cd8294da0bb34ce").endswith("/af/d9/de/afd9ded10f1efd368cd8294da0bb34ce.jpg")
+
+
+def test_shard_and_merge_pooler_cache_matches_single_gpu(tmp_path):
+    data = _make_dataset(tmp_path)
+    model = BGERetriever(_MockBackbone(), _MockProcessor(), fusion="mean")
+
+    build_pooler_cache(model, data.gallery, tmp_path / "single", batch_size=2, dtype="float32")
+    s0 = shard_dict(data.gallery, rank=0, world_size=2)
+    s1 = shard_dict(data.gallery, rank=1, world_size=2)
+    assert set(s0) | set(s1) == set(data.gallery) and not (set(s0) & set(s1))
+
+    build_pooler_cache(model, s0, tmp_path / "shard0", batch_size=2, dtype="float32")
+    build_pooler_cache(model, s1, tmp_path / "shard1", batch_size=2, dtype="float32")
+    meta = merge_pooler_shards([tmp_path / "shard0", tmp_path / "shard1"], tmp_path / "merged")
+    assert meta["count"] == 5
+
+    single = PoolerCache(tmp_path / "single")
+    merged = PoolerCache(tmp_path / "merged")
+    assert single.ids == merged.ids
+    assert torch.allclose(single.pooler, merged.pooler, atol=1e-5)

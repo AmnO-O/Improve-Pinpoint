@@ -53,6 +53,40 @@ def build_pooler_cache(model, gallery, cache_dir, metadata=None, batch_size=32, 
     return meta
 
 
+def merge_pooler_shards(shard_dirs, out_dir, metadata=None):
+    """Merge per-rank pooler shards into a single canonical PoolerCache."""
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    all_ids, all_pooler = [], []
+    for sdir in shard_dirs:
+        payload = torch.load(Path(sdir) / "pooler.pt", map_location="cpu", weights_only=True)
+        all_ids.extend(payload["ids"])
+        all_pooler.append(payload["pooler"])
+
+    if len(all_ids) != len(set(all_ids)) or not all_ids:
+        raise ValueError("Merged pooler shards contain duplicate or empty IDs")
+
+    pooler_cat = torch.cat(all_pooler, dim=0)
+    order = sorted(range(len(all_ids)), key=lambda i: all_ids[i])
+    ordered_ids = [all_ids[i] for i in order]
+    ordered_pooler = pooler_cat[order]
+    torch.save({"ids": ordered_ids, "pooler": ordered_pooler}, out_path / "pooler.pt")
+
+    dtype = "float16" if ordered_pooler.dtype == torch.float16 else "float32"
+    meta = dict(metadata or {})
+    meta.update({
+        "version": 1,
+        "feature_layer": "vision.pooler_output",
+        "dtype": dtype,
+        "count": len(ordered_ids),
+        "dim": int(ordered_pooler.shape[1]),
+    })
+    tmp = out_path / "manifest.tmp"
+    tmp.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    tmp.replace(out_path / "manifest.json")
+    return meta
+
+
 class PoolerCache:
     """Loads pre-projection pooler_output [N, D_v] and projects on-the-fly."""
 

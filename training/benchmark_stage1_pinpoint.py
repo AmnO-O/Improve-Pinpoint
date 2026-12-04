@@ -225,7 +225,74 @@ def eval_bge(data: RetrievalData, device: str, out_dir: Path, batch_size: int = 
     }
 
 
+def _qwen3_worker(rank: int, world_size: int, model_name: str, gallery_items: list, queries: list,
+                  gallery_map: dict, batch_size: int, out_dir: str):
+    device = f"cuda:{rank}"
+    torch.cuda.set_device(rank)
+    embedder = Qwen3VLEmbedder(model_name, device=device)
+
+    sub_gallery = dict(gallery_items[rank::world_size])
+    g_ids, g_emb = embedder.encode_gallery(sub_gallery, batch_size=batch_size) if sub_gallery else ([], torch.empty(0))
+
+    sub_queries = queries[rank::world_size]
+    q_emb = embedder.encode_queries(sub_queries, gallery_map, batch_size=batch_size) if sub_queries else torch.empty(0)
+    peak = torch.cuda.max_memory_allocated(device)
+    torch.save({
+        "g_ids": g_ids,
+        "g_emb": g_emb,
+        "q_indices": list(range(rank, len(queries), world_size)),
+        "q_emb": q_emb,
+        "params": embedder.num_parameters,
+        "peak_vram": peak,
+    }, Path(out_dir) / f"qwen3_rank_{rank}.pt")
+
+
 def eval_qwen3(data: RetrievalData, device: str, out_dir: Path, batch_size: int = 8):
+    num_gpus = torch.cuda.device_count() if torch.device(device).type == "cuda" else 0
+    if num_gpus > 1:
+        import torch.multiprocessing as mp
+
+        gallery_items = sorted(data.gallery.items())
+        t0 = time.perf_counter()
+        mp.spawn(
+            _qwen3_worker,
+            args=(num_gpus, "Qwen/Qwen3-VL-Embedding-2B", gallery_items, data.queries, data.gallery, batch_size, str(out_dir)),
+            nprocs=num_gpus,
+            join=True,
+        )
+        total_secs = time.perf_counter() - t0
+        g_ids, g_embs, q_pairs = [], [], []
+        num_params, peak_vram = 0, 0
+        for rank in range(num_gpus):
+            payload = torch.load(out_dir / f"qwen3_rank_{rank}.pt", map_location="cpu", weights_only=True)
+            g_ids.extend(payload["g_ids"])
+            if len(payload["g_emb"]):
+                g_embs.append(payload["g_emb"])
+            for idx, emb in zip(payload["q_indices"], payload["q_emb"]):
+                q_pairs.append((idx, emb))
+            num_params = payload["params"]
+            peak_vram = max(peak_vram, payload["peak_vram"])
+        gallery_emb = torch.cat(g_embs, dim=0)
+        q_pairs.sort(key=lambda x: x[0])
+        q_emb = torch.stack([e for _, e in q_pairs], dim=0).to(device)
+        search = VectorSearch(g_ids, gallery_emb.to(device))
+        exclude = [set(q.reference_ids) for q in data.queries]
+        ranked_ids, _ = search.search(q_emb, k=50, exclude_ids=exclude)
+        predictions = {q.query_id: r for q, r in zip(data.queries, ranked_ids)}
+        pred_path = out_dir / "pp_qwen3_zs.json"
+        save_pinpoint_json(pred_path, predictions)
+        metrics = evaluate_predictions(predictions, data.queries, ks=(1, 5, 10, 25, 50))
+        return {
+            "model": f"Qwen/Qwen3-VL-Embedding-2B ({num_gpus}xGPU)",
+            "parameters": num_params,
+            "gallery_encode_seconds": total_secs,
+            "gallery_images_per_sec": len(data.gallery) / max(1e-6, total_secs),
+            "query_seconds_per_query": total_secs / max(1, len(data.queries)),
+            "peak_vram_gb": peak_vram / (1024 ** 3),
+            "metrics": metrics,
+            "predictions_path": str(pred_path),
+        }
+
     embedder = Qwen3VLEmbedder("Qwen/Qwen3-VL-Embedding-2B", device=device)
     if torch.device(device).type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
