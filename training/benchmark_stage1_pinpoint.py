@@ -285,6 +285,7 @@ def main():
     parser.add_argument("--max-queries", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--skip-bge", action="store_true")
     parser.add_argument("--skip-qwen", action="store_true")
     parser.add_argument("--run-official-eval", action="store_true")
     args = parser.parse_args()
@@ -297,7 +298,9 @@ def main():
     )
     print(f"Prepared PinPoint subset: {len(data.queries)} valid queries, {len(data.gallery)} gallery images")
 
-    reports = [eval_bge(data, args.device, out_dir)]
+    reports = []
+    if not args.skip_bge:
+        reports.append(eval_bge(data, args.device, out_dir))
     if not args.skip_qwen:
         reports.append(eval_qwen3(data, args.device, out_dir))
 
