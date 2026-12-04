@@ -9,6 +9,7 @@ from ml.config import TrainStage1Config
 from ml.indexer import PoolerCache, build_pooler_cache
 from ml.pipeline import retrieve_top_c
 from ml.retriever import BGERetriever, MultiImageFusion, VectorSearch
+from training.benchmark_stage1_pinpoint import last_token_pool, signature_to_url
 from training.datasets import Query, RetrievalData
 from training.evaluate import evaluate_predictions
 from training.train_stage1 import train_stage1
@@ -136,3 +137,16 @@ def test_train_stage1_updates_projection_and_blocks_pinpoint(tmp_path):
         assert False, "Expected ValueError for PinPoint training"
     except ValueError:
         pass
+
+
+def test_last_token_pool_left_and_right_padding():
+    hidden = torch.tensor([
+        [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]],
+        [[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]],
+    ])
+    left_mask = torch.tensor([[0, 1, 1], [1, 1, 1]])
+    assert torch.allclose(last_token_pool(hidden, left_mask), torch.tensor([[5.0, 6.0], [11.0, 12.0]]))
+
+    right_mask = torch.tensor([[1, 1, 0], [1, 0, 0]])
+    assert torch.allclose(last_token_pool(hidden, right_mask), torch.tensor([[3.0, 4.0], [7.0, 8.0]]))
+    assert signature_to_url("afd9ded10f1efd368cd8294da0bb34ce").endswith("/af/d9/de/afd9ded10f1efd368cd8294da0bb34ce.jpg")
