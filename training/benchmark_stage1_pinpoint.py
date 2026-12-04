@@ -47,10 +47,27 @@ def _download_one(signature: str, image_dir: Path, timeout: float = 8.0):
         return signature, None
 
 
-def prepare_pinpoint_subset(parquet_path: Path, image_dir: Path, max_queries: int = 500, workers: int = 16):
-    """Download images for up to max_queries PinPoint queries and build a clean RetrievalData."""
+def prepare_pinpoint_subset(
+    parquet_path: Path,
+    image_dir: Path,
+    max_queries: int = 1000,
+    workers: int = 16,
+    seed: int = 42,
+):
+    """Stratified-sample up to max_queries PinPoint queries (seeded, reproducible) and download images."""
     image_dir.mkdir(parents=True, exist_ok=True)
-    df = pd.read_parquet(parquet_path).head(max_queries)
+    df_full = pd.read_parquet(parquet_path)
+    if max_queries < len(df_full) and "query_category" in df_full.columns:
+        sampled = []
+        for _, grp in df_full.groupby("query_category", sort=True):
+            n = max(1, round(len(grp) * max_queries / len(df_full)))
+            sampled.append(grp.sample(n=min(len(grp), n), random_state=seed))
+        df = pd.concat(sampled)
+        if len(df) > max_queries:
+            df = df.sample(n=max_queries, random_state=seed)
+        df = df.sort_values("query_id")
+    else:
+        df = df_full.head(max_queries)
     rows = df.to_dict("records")
 
     needed_sigs = set()
@@ -245,7 +262,8 @@ def main():
     parser.add_argument("--parquet", default="pinpoint-dataset/pinpoint_licensed.parquet")
     parser.add_argument("--image-dir", default="data/pinpoint_images")
     parser.add_argument("--out-dir", default="checkpoints/phase1_benchmark")
-    parser.add_argument("--max-queries", type=int, default=500)
+    parser.add_argument("--max-queries", type=int, default=1000)
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--skip-qwen", action="store_true")
     parser.add_argument("--run-official-eval", action="store_true")
@@ -253,7 +271,10 @@ def main():
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    data = prepare_pinpoint_subset(Path(args.parquet), Path(args.image_dir), max_queries=args.max_queries)
+    data = prepare_pinpoint_subset(Path(args.parquet), Path(args.image_dir), max_queries=args.max_queries, seed=args.seed)
+    (out_dir / "selected_query_ids.json").write_text(
+        json.dumps([q.query_id for q in data.queries], indent=2), encoding="utf-8"
+    )
     print(f"Prepared PinPoint subset: {len(data.queries)} valid queries, {len(data.gallery)} gallery images")
 
     reports = [eval_bge(data, args.device, out_dir)]
