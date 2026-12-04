@@ -6,10 +6,10 @@ Composed Image Retrieval (CIR) system built around a modular **Retrieve → Rera
 
 | Component | Status | Notes |
 | :--- | :---: | :--- |
-| **Stage 0 (`ml/indexer.py`)** | Ready | Offline `pooler_output [N, 1024]` cache (`fp16`) + on-the-fly `visual_projection` |
-| **Stage 1 (`ml/retriever.py`, `training/train_stage1.py`)** | Ready | `BGERetriever` (`BAAI/BGE-VL-large`), `MultiImageFusion`, `VectorSearch`, AMP + Warmup/Cosine |
-| **Evaluation (`training/evaluate.py`, `pinpoint-dataset/evaluate.py`)** | Ready | CIRR (`Recall@K`, `SubsetRecall@K`) & PinPoint (`mAP@10`, `NegRecall@10`, `ling_sens`) |
-| **Stage 2 (`ml/reranker.py`, `training/train_stage2.py`)** | Planned | Placeholder file only; not implemented yet |
+| **Stage 0 (`ml/indexer.py`)** | Ready | Offline gallery cache + 2-GPU sharded encoding (`training/encode_parallel.py`) |
+| **Stage 1 (`ml/retriever.py`, `training/benchmark_stage1_pinpoint.py`)** | Active (Updated) | Primary Stage 1 switched to **`Qwen/Qwen3-VL-Embedding-2B`** (`2.13B`) after Phase 1 benchmark (see [RESULTS.md](RESULTS.md)); `BGE-VL-large` (`0.43B`) kept as baseline |
+| **Evaluation (`training/evaluate.py`, `pinpoint-dataset/evaluate.py`)** | Ready | `mAP@K`, `Recall@K` (`K={1,5,10,25,50}`), `NegRecall@10`, `ling_sens` |
+| **Stage 2 (`ml/reranker.py`, `training/train_stage2.py`)** | Planned | Must be `<= 1.8B` params so total pipeline stays `<= 4B` |
 | **Web App (`backend/`, `frontend/`)** | Planned | Empty skeleton only; web server/UI is not runnable yet |
 
 ## Project Structure
