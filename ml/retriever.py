@@ -140,6 +140,122 @@ class BGERetriever(nn.Module):
             raise ValueError("No trainable parameters for selected policy")
 
 
+def last_token_pool(last_hidden_state: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+    """Pool the last non-padding token representation for left- or right-padded batches."""
+    left_padded = attention_mask[:, -1].sum() == attention_mask.shape[0]
+    if left_padded:
+        return last_hidden_state[:, -1]
+    seq_lens = attention_mask.sum(dim=1) - 1
+    batch_idx = torch.arange(last_hidden_state.shape[0], device=last_hidden_state.device)
+    return last_hidden_state[batch_idx, seq_lens]
+
+
+class Qwen3VLRetriever(nn.Module):
+    """Qwen3-VL-Embedding-2B retriever using official system+user chat template & MRL support."""
+
+    def __init__(
+        self,
+        model,
+        processor,
+        embed_dim: int = 2048,
+        query_instruction: str = "Retrieve the target image that matches the reference image(s) and modification instruction.",
+        gallery_instruction: str = "Represent this image for retrieval.",
+    ):
+        super().__init__()
+        self.model = model
+        self.processor = processor
+        self.embed_dim = embed_dim
+        self.query_instruction = query_instruction
+        self.gallery_instruction = gallery_instruction
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        model_name: str = "Qwen/Qwen3-VL-Embedding-2B",
+        device: str = "cuda",
+        embed_dim: int = 2048,
+        query_instruction: str = "Retrieve the target image that matches the reference image(s) and modification instruction.",
+        gallery_instruction: str = "Represent this image for retrieval.",
+    ):
+        from transformers import AutoModel, AutoProcessor
+
+        target_device = torch.device(device)
+        dtype = torch.float16 if target_device.type == "cuda" else torch.float32
+        processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True)
+        if hasattr(processor, "tokenizer"):
+            processor.tokenizer.padding_side = "left"
+        model = AutoModel.from_pretrained(model_name, torch_dtype=dtype, trust_remote_code=True).to(target_device)
+        return cls(model, processor, embed_dim=embed_dim, query_instruction=query_instruction, gallery_instruction=gallery_instruction)
+
+    @property
+    def device(self):
+        return next(self.model.parameters()).device
+
+    def _encode_conversations(self, conversations, pil_images):
+        texts = [
+            self.processor.apply_chat_template(conv, tokenize=False, add_generation_prompt=True)
+            for conv in conversations
+        ]
+        flat_images = [img for imgs in pil_images for img in imgs]
+        raw_inputs = self.processor(
+            text=texts,
+            images=flat_images if flat_images else None,
+            padding=True,
+            return_tensors="pt",
+        )
+        inputs = {k: v.to(self.device) if hasattr(v, "to") else v for k, v in raw_inputs.items()}
+        with torch.inference_mode():
+            outputs = self.model(**inputs, return_dict=True)
+            hidden = getattr(outputs, "last_hidden_state", None)
+            if hidden is None:
+                hidden = outputs.hidden_states[-1]
+            emb = last_token_pool(hidden, inputs["attention_mask"]).float()
+            if self.embed_dim and self.embed_dim < emb.shape[-1]:
+                emb = emb[:, :self.embed_dim]
+            return F.normalize(emb, dim=-1)
+
+    def encode_gallery_paths(self, paths, batch_size: int = 8):
+        self.eval()
+        chunks = []
+        for start in range(0, len(paths), batch_size):
+            batch_paths = paths[start:start + batch_size]
+            convs, imgs = [], []
+            for p in batch_paths:
+                with Image.open(p) as im:
+                    imgs.append([im.convert("RGB")])
+                convs.append([
+                    {"role": "system", "content": [{"type": "text", "text": self.gallery_instruction}]},
+                    {"role": "user", "content": [{"type": "image"}]},
+                ])
+            chunks.append(self._encode_conversations(convs, imgs).cpu())
+        return torch.cat(chunks, dim=0)
+
+    def encode_queries(self, records, gallery, batch_size: int = 8, mode: str = "composed"):
+        if mode not in {"composed", "image", "text"}:
+            raise ValueError("mode must be 'composed', 'image', or 'text'")
+        self.eval()
+        chunks = []
+        for start in range(0, len(records), batch_size):
+            batch = records[start:start + batch_size]
+            convs, imgs = [], []
+            for q in batch:
+                q_imgs, content = [], []
+                if mode != "text":
+                    for ref_id in q.reference_ids:
+                        with Image.open(gallery[ref_id]) as im:
+                            q_imgs.append(im.convert("RGB"))
+                        content.append({"type": "image"})
+                if mode != "image":
+                    content.append({"type": "text", "text": q.instruction})
+                imgs.append(q_imgs)
+                convs.append([
+                    {"role": "system", "content": [{"type": "text", "text": self.query_instruction}]},
+                    {"role": "user", "content": content},
+                ])
+            chunks.append(self._encode_conversations(convs, imgs).cpu())
+        return torch.cat(chunks, dim=0)
+
+
 class VectorSearch:
     """Vectorized GPU/CPU inner-product top-C search with tensor-based masking."""
 

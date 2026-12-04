@@ -6,10 +6,10 @@ from torch import nn
 from torch.nn import functional as F
 
 from ml.config import TrainStage1Config
-from ml.indexer import PoolerCache, build_pooler_cache, merge_pooler_shards
+from ml.indexer import EmbeddingCache, PoolerCache, build_pooler_cache, merge_embedding_shards, merge_pooler_shards, save_embedding_cache
 from ml.pipeline import retrieve_top_c
-from ml.retriever import BGERetriever, MultiImageFusion, VectorSearch
-from training.benchmark_stage1_pinpoint import last_token_pool, signature_to_url
+from ml.retriever import BGERetriever, MultiImageFusion, Qwen3VLRetriever, VectorSearch, last_token_pool
+from training.benchmark_stage1_pinpoint import signature_to_url
 from training.datasets import Query, RetrievalData
 from training.encode_parallel import shard_dict
 from training.evaluate import evaluate_predictions
@@ -171,3 +171,52 @@ def test_shard_and_merge_pooler_cache_matches_single_gpu(tmp_path):
     merged = PoolerCache(tmp_path / "merged")
     assert single.ids == merged.ids
     assert torch.allclose(single.pooler, merged.pooler, atol=1e-5)
+
+
+class _MockQwen3Model(nn.Module):
+    def __init__(self, hidden=16):
+        super().__init__()
+        self.proj = nn.Linear(1, hidden)
+
+    def forward(self, input_ids, attention_mask, **kwargs):
+        seq = input_ids.float().unsqueeze(-1)
+        return SimpleNamespace(last_hidden_state=self.proj(seq))
+
+
+class _MockQwen3Processor:
+    def __init__(self):
+        self.calls = []
+
+    def apply_chat_template(self, conv, tokenize=False, add_generation_prompt=False):
+        self.calls.append((conv, add_generation_prompt))
+        roles = "|".join(m["role"] for m in conv)
+        return f"{roles}|gen={add_generation_prompt}"
+
+    def __call__(self, text, images=None, padding=True, return_tensors="pt"):
+        ids = torch.tensor([[1, 2, 3, 4] for _ in text], dtype=torch.long)
+        mask = torch.ones_like(ids)
+        return {"input_ids": ids, "attention_mask": mask}
+
+
+def test_qwen3_retriever_official_prompt_mrl_and_embedding_cache(tmp_path):
+    data = _make_dataset(tmp_path)
+    proc = _MockQwen3Processor()
+    retriever = Qwen3VLRetriever(_MockQwen3Model(hidden=16), proc, embed_dim=8)
+
+    g_ids = sorted(data.gallery.keys())
+    g_emb = retriever.encode_gallery_paths([data.gallery[i] for i in g_ids], batch_size=2)
+    assert g_emb.shape == (5, 8)
+    assert torch.allclose(g_emb.norm(dim=-1), torch.ones(5), atol=1e-5)
+    assert all(conv[0]["role"] == "system" and add_gen is True for conv, add_gen in proc.calls)
+
+    q_emb = retriever.encode_queries(data.queries, data.gallery, batch_size=2, mode="composed")
+    assert q_emb.shape == (2, 8)
+    assert torch.allclose(q_emb.norm(dim=-1), torch.ones(2), atol=1e-5)
+
+    save_embedding_cache(g_ids[:3], g_emb[:3], tmp_path / "e0", dtype="float32")
+    save_embedding_cache(g_ids[3:], g_emb[3:], tmp_path / "e1", dtype="float32")
+    meta = merge_embedding_shards([tmp_path / "e0", tmp_path / "e1"], tmp_path / "e_merged")
+    assert meta["count"] == 5 and meta["dim"] == 8
+    loaded = EmbeddingCache(tmp_path / "e_merged")
+    assert loaded.ids == g_ids
+    assert torch.allclose(loaded.embeddings, g_emb, atol=1e-5)

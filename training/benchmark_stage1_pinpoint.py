@@ -13,10 +13,10 @@ import torch
 from PIL import Image
 from torch.nn import functional as F
 
-from ml.config import ModelConfig
+from ml.config import ModelConfig, Qwen3ModelConfig
 from ml.indexer import PoolerCache, build_pooler_cache, merge_pooler_shards
 from ml.pipeline import retrieve_top_c, save_pinpoint_json
-from ml.retriever import BGERetriever, VectorSearch
+from ml.retriever import BGERetriever, Qwen3VLRetriever, VectorSearch, last_token_pool
 from training.datasets import Query, RetrievalData
 from training.datasets.pinpoint import normalize_query_id
 from training.evaluate import evaluate_predictions
@@ -116,87 +116,6 @@ def prepare_pinpoint_subset(
     return RetrievalData(queries=queries, gallery=gallery, split="test", protocol="pinpoint_subset")
 
 
-def last_token_pool(last_hidden_state: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
-    left_padded = attention_mask[:, -1].sum() == attention_mask.shape[0]
-    if left_padded:
-        return last_hidden_state[:, -1]
-    seq_lens = attention_mask.sum(dim=1) - 1
-    batch_idx = torch.arange(last_hidden_state.shape[0], device=last_hidden_state.device)
-    return last_hidden_state[batch_idx, seq_lens]
-
-
-class Qwen3VLEmbedder:
-    """Zero-shot wrapper for Qwen/Qwen3-VL-Embedding-2B using transformers."""
-
-    def __init__(self, model_name="Qwen/Qwen3-VL-Embedding-2B", device="cuda"):
-        from transformers import AutoModel, AutoProcessor
-
-        self.device = torch.device(device)
-        dtype = torch.float16 if self.device.type == "cuda" else torch.float32
-        self.processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True)
-        if hasattr(self.processor, "tokenizer"):
-            self.processor.tokenizer.padding_side = "left"
-        self.model = AutoModel.from_pretrained(
-            model_name, torch_dtype=dtype, trust_remote_code=True
-        ).to(self.device)
-        self.model.eval()
-
-    @property
-    def num_parameters(self):
-        return sum(p.numel() for p in self.model.parameters())
-
-    def _encode_messages(self, messages_list, pil_images_list):
-        texts = [
-            self.processor.apply_chat_template(m, tokenize=False, add_generation_prompt=False)
-            for m in messages_list
-        ]
-        flat_images = [img for imgs in pil_images_list for img in imgs]
-        inputs = self.processor(
-            text=texts,
-            images=flat_images if flat_images else None,
-            padding=True,
-            return_tensors="pt",
-        ).to(self.device)
-        with torch.inference_mode():
-            outputs = self.model(**inputs, return_dict=True)
-            hidden = getattr(outputs, "last_hidden_state", None)
-            if hidden is None:
-                hidden = outputs.hidden_states[-1]
-            emb = last_token_pool(hidden, inputs["attention_mask"])
-            return F.normalize(emb.float(), dim=-1)
-
-    def encode_gallery(self, gallery: dict[str, Path], batch_size: int = 8):
-        ids = sorted(gallery.keys())
-        chunks = []
-        for start in range(0, len(ids), batch_size):
-            batch_ids = ids[start:start + batch_size]
-            msgs, imgs = [], []
-            for gid in batch_ids:
-                with Image.open(gallery[gid]) as im:
-                    imgs.append([im.convert("RGB")])
-                msgs.append([{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Represent this image for retrieval."}]}])
-            chunks.append(self._encode_messages(msgs, imgs).cpu())
-        return ids, torch.cat(chunks, dim=0)
-
-    def encode_queries(self, queries: list[Query], gallery: dict[str, Path], batch_size: int = 8):
-        chunks = []
-        for start in range(0, len(queries), batch_size):
-            batch = queries[start:start + batch_size]
-            msgs, imgs = [], []
-            for q in batch:
-                q_imgs = []
-                content = []
-                for ref_id in q.reference_ids:
-                    with Image.open(gallery[ref_id]) as im:
-                        q_imgs.append(im.convert("RGB"))
-                    content.append({"type": "image"})
-                content.append({"type": "text", "text": f"Find the target image matching this modification: {q.instruction}"})
-                imgs.append(q_imgs)
-                msgs.append([{"role": "user", "content": content}])
-            chunks.append(self._encode_messages(msgs, imgs).cpu())
-        return torch.cat(chunks, dim=0)
-
-
 def _bge_worker(rank: int, world_size: int, model_name: str, revision: str, fusion: str,
                 gallery_items: list, out_dir: str, batch_size: int):
     device = f"cuda:{rank}"
@@ -249,29 +168,35 @@ def eval_bge(data: RetrievalData, device: str, out_dir: Path, batch_size: int = 
     }
 
 
-def _qwen3_worker(rank: int, world_size: int, model_name: str, gallery_items: list, queries: list,
+def _qwen3_worker(rank: int, world_size: int, qcfg: Qwen3ModelConfig, gallery_items: list, queries: list,
                   gallery_map: dict, batch_size: int, out_dir: str):
     device = f"cuda:{rank}"
     torch.cuda.set_device(rank)
-    embedder = Qwen3VLEmbedder(model_name, device=device)
+    retriever = Qwen3VLRetriever.from_pretrained(
+        qcfg.name, device=device, embed_dim=qcfg.embed_dim,
+        query_instruction=qcfg.query_instruction, gallery_instruction=qcfg.gallery_instruction,
+    )
 
-    sub_gallery = dict(gallery_items[rank::world_size])
-    g_ids, g_emb = embedder.encode_gallery(sub_gallery, batch_size=batch_size) if sub_gallery else ([], torch.empty(0))
+    sub_items = gallery_items[rank::world_size]
+    g_ids = [k for k, _ in sub_items]
+    g_paths = [p for _, p in sub_items]
+    g_emb = retriever.encode_gallery_paths(g_paths, batch_size=batch_size) if g_paths else torch.empty(0)
 
     sub_queries = queries[rank::world_size]
-    q_emb = embedder.encode_queries(sub_queries, gallery_map, batch_size=batch_size) if sub_queries else torch.empty(0)
+    q_emb = retriever.encode_queries(sub_queries, gallery_map, batch_size=batch_size) if sub_queries else torch.empty(0)
     peak = torch.cuda.max_memory_allocated(device)
     torch.save({
         "g_ids": g_ids,
         "g_emb": g_emb,
         "q_indices": list(range(rank, len(queries), world_size)),
         "q_emb": q_emb,
-        "params": embedder.num_parameters,
+        "params": sum(p.numel() for p in retriever.parameters()),
         "peak_vram": peak,
     }, Path(out_dir) / f"qwen3_rank_{rank}.pt")
 
 
 def eval_qwen3(data: RetrievalData, device: str, out_dir: Path, batch_size: int = 8):
+    qcfg = Qwen3ModelConfig()
     num_gpus = torch.cuda.device_count() if torch.device(device).type == "cuda" else 0
     if num_gpus > 1:
         import torch.multiprocessing as mp
@@ -280,7 +205,7 @@ def eval_qwen3(data: RetrievalData, device: str, out_dir: Path, batch_size: int 
         t0 = time.perf_counter()
         mp.spawn(
             _qwen3_worker,
-            args=(num_gpus, "Qwen/Qwen3-VL-Embedding-2B", gallery_items, data.queries, data.gallery, batch_size, str(out_dir)),
+            args=(num_gpus, qcfg, gallery_items, data.queries, data.gallery, batch_size, str(out_dir)),
             nprocs=num_gpus,
             join=True,
         )
@@ -317,17 +242,21 @@ def eval_qwen3(data: RetrievalData, device: str, out_dir: Path, batch_size: int 
             "predictions_path": str(pred_path),
         }
 
-    embedder = Qwen3VLEmbedder("Qwen/Qwen3-VL-Embedding-2B", device=device)
+    retriever = Qwen3VLRetriever.from_pretrained(
+        qcfg.name, device=device, embed_dim=qcfg.embed_dim,
+        query_instruction=qcfg.query_instruction, gallery_instruction=qcfg.gallery_instruction,
+    )
     if torch.device(device).type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
 
     t_enc0 = time.perf_counter()
-    ids, gallery_emb = embedder.encode_gallery(data.gallery, batch_size=batch_size)
+    ids = sorted(data.gallery.keys())
+    gallery_emb = retriever.encode_gallery_paths([data.gallery[i] for i in ids], batch_size=batch_size)
     enc_secs = time.perf_counter() - t_enc0
 
     search = VectorSearch(ids, gallery_emb.to(device))
     t_q0 = time.perf_counter()
-    q_emb = embedder.encode_queries(data.queries, data.gallery, batch_size=batch_size).to(device)
+    q_emb = retriever.encode_queries(data.queries, data.gallery, batch_size=batch_size).to(device)
     exclude = [set(q.reference_ids) for q in data.queries]
     ranked_ids, _ = search.search(q_emb, k=50, exclude_ids=exclude)
     q_secs = (time.perf_counter() - t_q0) / max(1, len(data.queries))
@@ -337,8 +266,8 @@ def eval_qwen3(data: RetrievalData, device: str, out_dir: Path, batch_size: int 
     save_pinpoint_json(pred_path, predictions)
     metrics = evaluate_predictions(predictions, data.queries, ks=(1, 5, 10, 25, 50))
     return {
-        "model": "Qwen/Qwen3-VL-Embedding-2B",
-        "parameters": embedder.num_parameters,
+        "model": qcfg.name,
+        "parameters": sum(p.numel() for p in retriever.parameters()),
         "gallery_encode_seconds": enc_secs,
         "gallery_images_per_sec": len(data.gallery) / max(1e-6, enc_secs),
         "query_seconds_per_query": q_secs,

@@ -4,6 +4,16 @@ from dataclasses import dataclass, field
 
 DEFAULT_MODEL_NAME = "BAAI/BGE-VL-large"
 DEFAULT_MODEL_REVISION = "7cd5a17978ca37a05a37f35b541e41e6cc50f9c3"
+DEFAULT_QWEN3_MODEL_NAME = "Qwen/Qwen3-VL-Embedding-2B"
+
+
+@dataclass
+class Qwen3ModelConfig:
+    name: str = DEFAULT_QWEN3_MODEL_NAME
+    embed_dim: int = 2048  # MRL supports 64..2048
+    query_instruction: str = "Retrieve the target image that matches the reference image(s) and modification instruction."
+    gallery_instruction: str = "Represent this image for retrieval."
+    dtype: str = "float16"
 
 
 @dataclass
