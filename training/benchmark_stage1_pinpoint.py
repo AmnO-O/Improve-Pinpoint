@@ -14,7 +14,7 @@ from PIL import Image
 from torch.nn import functional as F
 
 from ml.config import ModelConfig
-from ml.indexer import PoolerCache, build_pooler_cache
+from ml.indexer import PoolerCache, build_pooler_cache, merge_pooler_shards
 from ml.pipeline import retrieve_top_c, save_pinpoint_json
 from ml.retriever import BGERetriever, VectorSearch
 from training.datasets import Query, RetrievalData
@@ -197,15 +197,39 @@ class Qwen3VLEmbedder:
         return torch.cat(chunks, dim=0)
 
 
+def _bge_worker(rank: int, world_size: int, model_name: str, revision: str, fusion: str,
+                gallery_items: list, out_dir: str, batch_size: int):
+    device = f"cuda:{rank}"
+    torch.cuda.set_device(rank)
+    model = BGERetriever.from_pretrained(model_name, revision, device=device, fusion=fusion)
+    sub_gallery = dict(gallery_items[rank::world_size])
+    if sub_gallery:
+        build_pooler_cache(model, sub_gallery, Path(out_dir) / f"bge_shard_{rank}", batch_size=batch_size, dtype="float16")
+
+
 def eval_bge(data: RetrievalData, device: str, out_dir: Path, batch_size: int = 32):
     mcfg = ModelConfig()
-    model = BGERetriever.from_pretrained(mcfg.name, mcfg.revision, device=device, fusion=mcfg.fusion)
     cache_dir = out_dir / "bge_pooler_cache"
+    num_gpus = torch.cuda.device_count() if torch.device(device).type == "cuda" else 0
 
-    if torch.device(device).type == "cuda":
-        torch.cuda.reset_peak_memory_stats(device)
     t_enc0 = time.perf_counter()
-    build_pooler_cache(model, data.gallery, cache_dir, batch_size=batch_size, dtype="float16")
+    if num_gpus > 1:
+        import torch.multiprocessing as mp
+        gallery_items = sorted(data.gallery.items())
+        mp.spawn(
+            _bge_worker,
+            args=(num_gpus, mcfg.name, mcfg.revision, mcfg.fusion, gallery_items, str(out_dir), batch_size),
+            nprocs=num_gpus,
+            join=True,
+        )
+        shard_dirs = [out_dir / f"bge_shard_{r}" for r in range(num_gpus) if (out_dir / f"bge_shard_{r}" / "pooler.pt").exists()]
+        merge_pooler_shards(shard_dirs, cache_dir)
+        model = BGERetriever.from_pretrained(mcfg.name, mcfg.revision, device=device, fusion=mcfg.fusion)
+    else:
+        model = BGERetriever.from_pretrained(mcfg.name, mcfg.revision, device=device, fusion=mcfg.fusion)
+        if torch.device(device).type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+        build_pooler_cache(model, data.gallery, cache_dir, batch_size=batch_size, dtype="float16")
     enc_secs = time.perf_counter() - t_enc0
 
     cache = PoolerCache(cache_dir)
@@ -214,7 +238,7 @@ def eval_bge(data: RetrievalData, device: str, out_dir: Path, batch_size: int = 
     save_pinpoint_json(pred_path, out["predictions"])
     metrics = evaluate_predictions(out["predictions"], data.queries, ks=(1, 5, 10, 25, 50))
     return {
-        "model": mcfg.name,
+        "model": f"{mcfg.name} ({max(1, num_gpus)}xGPU)" if num_gpus > 1 else mcfg.name,
         "parameters": sum(p.numel() for p in model.parameters()),
         "gallery_encode_seconds": enc_secs,
         "gallery_images_per_sec": len(data.gallery) / max(1e-6, enc_secs),
