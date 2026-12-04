@@ -1,0 +1,54 @@
+"""Configuration dataclasses for Stage 0 (pooler cache) and Stage 1 (retriever)."""
+from dataclasses import dataclass, field
+
+
+DEFAULT_MODEL_NAME = "BAAI/BGE-VL-large"
+DEFAULT_MODEL_REVISION = "7cd5a17978ca37a05a37f35b541e41e6cc50f9c3"
+
+
+@dataclass
+class ModelConfig:
+    name: str = DEFAULT_MODEL_NAME
+    revision: str = DEFAULT_MODEL_REVISION
+    fusion: str = "mean"  # "mean" or "attention"
+    max_images: int = 2
+    projection_dim: int = 768
+    vision_hidden_dim: int = 1024
+    logit_scale_init: float = 2.6592  # 1 / exp(2.6592) ~= 0.07
+
+
+@dataclass
+class IndexerConfig:
+    cache_dir: str = "checkpoints/pooler_cache"
+    batch_size: int = 32
+    dtype: str = "float16"  # "float16" or "float32"
+    use_faiss: bool = False
+
+
+@dataclass
+class TrainStage1Config:
+    seed: int = 42
+    device: str = "cuda"
+    policy: str = "projection"  # "projection", "fusion", or "all"
+    steps: int = 1500
+    batch_size: int = 16
+    hard_negatives: int = 4
+    lr: float = 1e-5
+    weight_decay: float = 0.01
+    warmup_ratio: float = 0.05
+    temperature: float = 0.07
+    learnable_temperature: bool = False
+    grad_clip: float = 1.0
+    amp: bool = True
+    save_every: int = 250
+    output: str = "checkpoints/retriever_stage1.pt"
+
+
+@dataclass
+class PipelineConfig:
+    model: ModelConfig = field(default_factory=ModelConfig)
+    indexer: IndexerConfig = field(default_factory=IndexerConfig)
+    top_c: int = 50
+    top_k: int = 50
+    batch_size: int = 32
+    mode: str = "composed"  # "composed", "image", or "text"

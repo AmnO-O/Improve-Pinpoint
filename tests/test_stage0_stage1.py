@@ -1,0 +1,138 @@
+"""Unit tests for Stage 0 (PoolerCache) and Stage 1 (BGERetriever, VectorSearch, train_stage1)."""
+from types import SimpleNamespace
+from PIL import Image
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from ml.config import TrainStage1Config
+from ml.indexer import PoolerCache, build_pooler_cache
+from ml.pipeline import retrieve_top_c
+from ml.retriever import BGERetriever, MultiImageFusion, VectorSearch
+from training.datasets import Query, RetrievalData
+from training.evaluate import evaluate_predictions
+from training.train_stage1 import train_stage1
+
+
+class _MockVisionModel(nn.Module):
+    def __init__(self, hidden=16):
+        super().__init__()
+        self.proj = nn.Linear(3, hidden)
+
+    def forward(self, pixel_values, return_dict=True):
+        pooled = self.proj(pixel_values.mean(dim=(-2, -1)))
+        return SimpleNamespace(pooler_output=pooled)
+
+
+class _MockBackbone(nn.Module):
+    def __init__(self, vision_dim=16, proj_dim=8):
+        super().__init__()
+        self.config = SimpleNamespace(
+            projection_dim=proj_dim,
+            text_config=SimpleNamespace(max_position_embeddings=32),
+        )
+        self.vision_model = _MockVisionModel(vision_dim)
+        self.visual_projection = nn.Linear(vision_dim, proj_dim, bias=False)
+        self.text_embed = nn.Embedding(64, proj_dim)
+        self.text_projection = nn.Linear(proj_dim, proj_dim, bias=False)
+
+    def get_image_features(self, pixel_values):
+        return self.visual_projection(self.vision_model(pixel_values=pixel_values).pooler_output)
+
+    def get_text_features(self, input_ids, **kwargs):
+        return self.text_projection(self.text_embed(input_ids).mean(dim=1))
+
+
+class _MockProcessor:
+    def __call__(self, images=None, text=None, padding=True, return_tensors="pt"):
+        if images is not None:
+            tensors = []
+            for img in images:
+                r, g, b = img.getpixel((0, 0))
+                t = torch.zeros(3, 8, 8)
+                t[0], t[1], t[2] = r / 255.0, g / 255.0, b / 255.0
+                tensors.append(t)
+            return {"pixel_values": torch.stack(tensors)}
+        max_len = max(len(t.split()) for t in text)
+        ids = torch.zeros(len(text), max_len, dtype=torch.long)
+        for r, t in enumerate(text):
+            for c, w in enumerate(t.split()):
+                ids[r, c] = (sum(ord(ch) for ch in w) % 63) + 1
+        return {"input_ids": ids}
+
+
+def _make_dataset(tmp_path):
+    gallery = {}
+    for name in ("g0", "g1", "g2", "g3", "g4"):
+        p = tmp_path / f"{name}.png"
+        Image.new("RGB", (8, 8), color=(30 * int(name[1]), 50, 80)).save(p)
+        gallery[name] = p
+    queries = [
+        Query("q1", ("g0",), "make it blue", positive_ids=("g2",), subset_ids=("g0", "g1", "g2", "g3")),
+        Query("q2", ("g0", "g1"), "combine both", positive_ids=("g4",), subset_ids=("g0", "g1", "g3", "g4")),
+    ]
+    return RetrievalData(queries, gallery, split="train", protocol="cirr")
+
+
+def test_multi_image_fusion_mean_and_attention():
+    img = torch.tensor([[[1.0, 0.0], [0.0, 1.0]], [[2.0, 2.0], [9.0, 9.0]]])
+    mask = torch.tensor([[True, True], [True, False]])
+    txt = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
+
+    mean_fusion = MultiImageFusion(dim=2, mode="mean", max_images=2)
+    out_mean = mean_fusion(img, txt, mask)
+    assert torch.allclose(out_mean[0], torch.tensor([0.5, 0.5]))
+    assert torch.allclose(out_mean[1], torch.tensor([2.0, 2.0]))
+
+    attn_fusion = MultiImageFusion(dim=2, mode="attention", max_images=2)
+    out_attn = attn_fusion(img, txt, mask)
+    assert out_attn.shape == (2, 2)
+    assert torch.isfinite(out_attn).all()
+
+
+def test_pooler_cache_matches_direct_encode_and_vector_search(tmp_path):
+    data = _make_dataset(tmp_path)
+    model = BGERetriever(_MockBackbone(), _MockProcessor(), fusion="mean")
+
+    meta = build_pooler_cache(model, data.gallery, tmp_path / "cache", batch_size=2, dtype="float32")
+    assert meta["count"] == 5
+    cache = PoolerCache(tmp_path / "cache")
+
+    projected = cache.project_gallery(model.backbone.visual_projection, device="cpu")
+    direct = model.encode_gallery(model.pixels([data.gallery[i] for i in cache.ids]))
+    assert torch.allclose(projected, direct, atol=1e-5)
+
+    out = retrieve_top_c(model, data, cache, VectorSearch, k=3, batch_size=2, mode="composed")
+    assert len(out["predictions"]["q1"]) == 3
+    assert "g0" not in out["predictions"]["q1"]
+    assert "g0" not in out["predictions"]["q2"] and "g1" not in out["predictions"]["q2"]
+
+    metrics = evaluate_predictions(out["predictions"], data.queries, ks=(1, 3), subset_predictions=out["subsets"])
+    assert 0.0 <= metrics["Recall@1"] <= 1.0
+    assert "SubsetRecall@1" in metrics
+
+
+def test_train_stage1_updates_projection_and_blocks_pinpoint(tmp_path):
+    data = _make_dataset(tmp_path)
+    model = BGERetriever(_MockBackbone(), _MockProcessor(), fusion="mean")
+    cfg = TrainStage1Config(
+        device="cpu",
+        steps=3,
+        batch_size=2,
+        hard_negatives=2,
+        amp=False,
+        save_every=2,
+        output=str(tmp_path / "ckpt.pt"),
+    )
+    history = train_stage1(model, data, cfg)
+    assert len(history) == 3
+    assert (tmp_path / "ckpt.pt").is_file()
+    assert (tmp_path / "ckpt.log.json").is_file()
+
+    # PinPoint must never be used for training.
+    pp_data = RetrievalData(data.queries, data.gallery, split="test", protocol="pinpoint")
+    try:
+        train_stage1(model, pp_data, cfg)
+        assert False, "Expected ValueError for PinPoint training"
+    except ValueError:
+        pass
