@@ -68,3 +68,32 @@ def save_pinpoint_json(path, predictions):
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {qid: {"retrieved_items": items} for qid, items in predictions.items()}
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def _zscore(values):
+    if not values:
+        return []
+    t = torch.tensor(values, dtype=torch.float32)
+    std = float(t.std(unbiased=False))
+    if std < 1e-8:
+        return [0.0] * len(values)
+    mean = float(t.mean())
+    return ((t - mean) / std).tolist()
+
+
+def fuse_and_rerank(candidate_ids, stage1_scores, rerank_probs, alpha: float = 0.5, tail_ids=()):
+    """Stage 3 Score Fusion: alpha * z(s1) + (1 - alpha) * z(logit(p_rerank)), then append tail_ids."""
+    if not (0.0 <= alpha <= 1.0):
+        raise ValueError("alpha must be in [0, 1]")
+    if len(candidate_ids) != len(stage1_scores) or len(candidate_ids) != len(rerank_probs):
+        raise ValueError("candidate_ids, stage1_scores, and rerank_probs must match in length")
+
+    eps = 1e-6
+    logits = [float(torch.logit(torch.tensor(min(1.0 - eps, max(eps, float(p)))))) for p in rerank_probs]
+    z1 = _zscore(stage1_scores)
+    z2 = _zscore(logits)
+    fused = [alpha * a + (1.0 - alpha) * b for a, b in zip(z1, z2)]
+
+    reranked = [cid for _, cid in sorted(zip(fused, candidate_ids), key=lambda x: (-x[0], x[1]))]
+    seen = set(reranked)
+    return reranked + [tid for tid in tail_ids if tid not in seen]

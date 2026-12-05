@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 DEFAULT_MODEL_NAME = "BAAI/BGE-VL-large"
 DEFAULT_MODEL_REVISION = "7cd5a17978ca37a05a37f35b541e41e6cc50f9c3"
 DEFAULT_QWEN3_MODEL_NAME = "Qwen/Qwen3-VL-Embedding-2B"
+DEFAULT_QWEN3_RERANKER_NAME = "Qwen/Qwen3-VL-Reranker-2B"
 
 
 @dataclass
@@ -15,6 +16,20 @@ class Qwen3ModelConfig:
     gallery_instruction: str = "Represent this image for retrieval."
     use_system_prompt: bool = False
     add_generation_prompt: bool = False
+    dtype: str = "float16"
+
+
+@dataclass
+class RerankerConfig:
+    name: str = DEFAULT_QWEN3_RERANKER_NAME
+    system_prompt: str = (
+        "Judge whether the Document meets the requirements based on the Query and the Instruct provided. "
+        "Note that the answer can only be 'yes' or 'no'."
+    )
+    instruct: str = "Given reference image(s) and a modification instruction, judge if the candidate image is the target."
+    top_c: int = 20
+    batch_size: int = 4
+    fusion_alpha: float = 0.5
     dtype: str = "float16"
 
 

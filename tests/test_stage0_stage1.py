@@ -7,7 +7,8 @@ from torch.nn import functional as F
 
 from ml.config import TrainStage1Config
 from ml.indexer import EmbeddingCache, PoolerCache, build_pooler_cache, merge_embedding_shards, merge_pooler_shards, save_embedding_cache
-from ml.pipeline import retrieve_top_c
+from ml.pipeline import fuse_and_rerank, retrieve_top_c
+from ml.reranker import Qwen3VLReranker
 from ml.retriever import BGERetriever, MultiImageFusion, Qwen3VLRetriever, VectorSearch, last_token_pool
 from training.benchmark_stage1_pinpoint import signature_to_url
 from training.datasets import Query, RetrievalData
@@ -254,3 +255,33 @@ def test_fp32_infonce_and_grad_cache_equivalence():
     )
     assert abs(loss_gc - float(loss_ref.detach())) < 1e-5
     assert torch.allclose(lin_ref.weight.grad, lin_gc.weight.grad, atol=1e-5)
+
+
+class _MockRerankerModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.dummy = nn.Parameter(torch.zeros(1))
+
+    def forward(self, input_ids, **kwargs):
+        b = input_ids.shape[0]
+        logits = torch.zeros(b, input_ids.shape[1], 10)
+        # Candidate 0 gets higher logit at yes=3 than no=4; candidate 1 gets opposite.
+        logits[0, -1, 3], logits[0, -1, 4] = 3.0, 0.0
+        if b > 1:
+            logits[1, -1, 3], logits[1, -1, 4] = 0.0, 3.0
+        return SimpleNamespace(logits=logits)
+
+
+def test_qwen3_reranker_and_score_fusion(tmp_path):
+    data = _make_dataset(tmp_path)
+    proc = _MockQwen3Processor()
+    reranker = Qwen3VLReranker(_MockRerankerModel(), proc, yes_token_id=3, no_token_id=4)
+    probs = reranker.score_candidates([data.gallery["g0"]], "make it blue", [data.gallery["g2"], data.gallery["g1"]], batch_size=2)
+    assert len(probs) == 2 and probs[0] > 0.9 and probs[1] < 0.1
+
+    # Stage 1 ranked g1 > g2, but reranker strongly prefers g2 -> alpha=0 flips to [g2, g1, g3]
+    fused = fuse_and_rerank(["g1", "g2"], [0.9, 0.8], [probs[1], probs[0]], alpha=0.0, tail_ids=["g3"])
+    assert fused == ["g2", "g1", "g3"]
+    # alpha=1.0 preserves Stage 1 order
+    s1_only = fuse_and_rerank(["g1", "g2"], [0.9, 0.8], [probs[1], probs[0]], alpha=1.0, tail_ids=["g3"])
+    assert s1_only == ["g1", "g2", "g3"]
