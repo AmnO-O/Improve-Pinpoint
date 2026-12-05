@@ -40,12 +40,13 @@ class Qwen3VLReranker(nn.Module):
         device: str = "cuda",
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         instruct: str = DEFAULT_INSTRUCT,
+        max_pixels: int = 448 * 448,
     ):
         from transformers import AutoModelForImageTextToText, AutoProcessor
 
         target_device = torch.device(device)
         dtype = torch.float16 if target_device.type == "cuda" else torch.float32
-        processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True)
+        processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True, max_pixels=max_pixels)
         tokenizer = getattr(processor, "tokenizer", processor)
         tokenizer.padding_side = "left"
 
@@ -104,7 +105,11 @@ class Qwen3VLReranker(nn.Module):
                 return_tensors="pt",
             )
             inputs = {k: v.to(self.device) if hasattr(v, "to") else v for k, v in raw.items()}
-            outputs = self.model(**inputs, return_dict=True)
+            try:
+                # Only compute lm_head logits on the final token (avoids ~3GB vocab allocation).
+                outputs = self.model(**inputs, logits_to_keep=1, return_dict=True)
+            except TypeError:
+                outputs = self.model(**inputs, return_dict=True)
             # With left-padding, the final position [-1] is the next-token prediction logit.
             last_logits = outputs.logits[:, -1, :].float()
             diff = last_logits[:, self.yes_token_id] - last_logits[:, self.no_token_id]

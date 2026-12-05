@@ -28,7 +28,7 @@ class RerankerConfig:
     )
     instruct: str = "Given reference image(s) and a modification instruction, judge if the candidate image is the target."
     top_c: int = 20
-    batch_size: int = 4
+    batch_size: int = 2
     fusion_alpha: float = 0.5
     dtype: str = "float16"
 
