@@ -169,12 +169,14 @@ def eval_bge(data: RetrievalData, device: str, out_dir: Path, batch_size: int = 
 
 
 def _qwen3_worker(rank: int, world_size: int, qcfg: Qwen3ModelConfig, gallery_items: list, queries: list,
-                  gallery_map: dict, batch_size: int, out_dir: str):
+                  gallery_map: dict, batch_size: int, out_dir: str, lora_adapter: str | None = None):
     device = f"cuda:{rank}"
     torch.cuda.set_device(rank)
     retriever = Qwen3VLRetriever.from_pretrained(
         qcfg.name, device=device, embed_dim=qcfg.embed_dim,
         query_instruction=qcfg.query_instruction, gallery_instruction=qcfg.gallery_instruction,
+        use_system_prompt=qcfg.use_system_prompt, add_generation_prompt=qcfg.add_generation_prompt,
+        lora_adapter=lora_adapter,
     )
 
     sub_items = gallery_items[rank::world_size]
@@ -195,9 +197,10 @@ def _qwen3_worker(rank: int, world_size: int, qcfg: Qwen3ModelConfig, gallery_it
     }, Path(out_dir) / f"qwen3_rank_{rank}.pt")
 
 
-def eval_qwen3(data: RetrievalData, device: str, out_dir: Path, batch_size: int = 8):
+def eval_qwen3(data: RetrievalData, device: str, out_dir: Path, batch_size: int = 8, lora_adapter: str | None = None):
     qcfg = Qwen3ModelConfig()
     num_gpus = torch.cuda.device_count() if torch.device(device).type == "cuda" else 0
+    tag = "pp_qwen3_lora" if lora_adapter else "pp_qwen3_zs"
     if num_gpus > 1:
         import torch.multiprocessing as mp
 
@@ -205,7 +208,7 @@ def eval_qwen3(data: RetrievalData, device: str, out_dir: Path, batch_size: int 
         t0 = time.perf_counter()
         mp.spawn(
             _qwen3_worker,
-            args=(num_gpus, qcfg, gallery_items, data.queries, data.gallery, batch_size, str(out_dir)),
+            args=(num_gpus, qcfg, gallery_items, data.queries, data.gallery, batch_size, str(out_dir), lora_adapter),
             nprocs=num_gpus,
             join=True,
         )
@@ -228,11 +231,11 @@ def eval_qwen3(data: RetrievalData, device: str, out_dir: Path, batch_size: int 
         exclude = [set(q.reference_ids) for q in data.queries]
         ranked_ids, _ = search.search(q_emb, k=50, exclude_ids=exclude)
         predictions = {q.query_id: r for q, r in zip(data.queries, ranked_ids)}
-        pred_path = out_dir / "pp_qwen3_zs.json"
+        pred_path = out_dir / f"{tag}.json"
         save_pinpoint_json(pred_path, predictions)
         metrics = evaluate_predictions(predictions, data.queries, ks=(1, 5, 10, 25, 50))
         return {
-            "model": f"Qwen/Qwen3-VL-Embedding-2B ({num_gpus}xGPU)",
+            "model": f"{qcfg.name}{'+LoRA' if lora_adapter else ''} ({num_gpus}xGPU)",
             "parameters": num_params,
             "gallery_encode_seconds": total_secs,
             "gallery_images_per_sec": len(data.gallery) / max(1e-6, total_secs),
@@ -245,6 +248,8 @@ def eval_qwen3(data: RetrievalData, device: str, out_dir: Path, batch_size: int 
     retriever = Qwen3VLRetriever.from_pretrained(
         qcfg.name, device=device, embed_dim=qcfg.embed_dim,
         query_instruction=qcfg.query_instruction, gallery_instruction=qcfg.gallery_instruction,
+        use_system_prompt=qcfg.use_system_prompt, add_generation_prompt=qcfg.add_generation_prompt,
+        lora_adapter=lora_adapter,
     )
     if torch.device(device).type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
@@ -262,11 +267,11 @@ def eval_qwen3(data: RetrievalData, device: str, out_dir: Path, batch_size: int 
     q_secs = (time.perf_counter() - t_q0) / max(1, len(data.queries))
 
     predictions = {q.query_id: r for q, r in zip(data.queries, ranked_ids)}
-    pred_path = out_dir / "pp_qwen3_zs.json"
+    pred_path = out_dir / f"{tag}.json"
     save_pinpoint_json(pred_path, predictions)
     metrics = evaluate_predictions(predictions, data.queries, ks=(1, 5, 10, 25, 50))
     return {
-        "model": qcfg.name,
+        "model": f"{qcfg.name}{'+LoRA' if lora_adapter else ''}",
         "parameters": sum(p.numel() for p in retriever.parameters()),
         "gallery_encode_seconds": enc_secs,
         "gallery_images_per_sec": len(data.gallery) / max(1e-6, enc_secs),
@@ -287,6 +292,7 @@ def main():
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--skip-bge", action="store_true")
     parser.add_argument("--skip-qwen", action="store_true")
+    parser.add_argument("--lora-adapter", default=None)
     parser.add_argument("--run-official-eval", action="store_true")
     args = parser.parse_args()
 
@@ -302,7 +308,7 @@ def main():
     if not args.skip_bge:
         reports.append(eval_bge(data, args.device, out_dir))
     if not args.skip_qwen:
-        reports.append(eval_qwen3(data, args.device, out_dir))
+        reports.append(eval_qwen3(data, args.device, out_dir, lora_adapter=args.lora_adapter))
 
     summary_path = out_dir / "phase1_summary.json"
     summary_path.write_text(json.dumps(reports, indent=2), encoding="utf-8")

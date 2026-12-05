@@ -182,6 +182,7 @@ class Qwen3VLRetriever(nn.Module):
         gallery_instruction: str = "Represent this image for retrieval.",
         use_system_prompt: bool = False,
         add_generation_prompt: bool = False,
+        lora_adapter: str | None = None,
     ):
         from transformers import AutoModel, AutoProcessor
 
@@ -191,6 +192,9 @@ class Qwen3VLRetriever(nn.Module):
         if hasattr(processor, "tokenizer"):
             processor.tokenizer.padding_side = "left"
         model = AutoModel.from_pretrained(model_name, torch_dtype=dtype, trust_remote_code=True).to(target_device)
+        if lora_adapter:
+            from peft import PeftModel
+            model = PeftModel.from_pretrained(model, str(lora_adapter)).merge_and_unload().to(target_device)
         return cls(
             model, processor, embed_dim=embed_dim,
             query_instruction=query_instruction, gallery_instruction=gallery_instruction,
