@@ -31,7 +31,29 @@
 | **Query Latency** | 105.0 ms/query | 433.4 ms/query | 4.13× slower |
 | **Peak VRAM** | 2.05 GB | 7.22 GB | Fits easily on 16 GB T4 |
 
-> **Note on Official PinPoint CSV**: Both `pp_bge_zs.json` and `pp_qwen3_zs.json` were generated, while the trailing `pinpoint-dataset/evaluate.py` call failed due to a missing `--ground_truth` flag (fixed in commit `4cfec0f`). `NegRecall@10` and `ling_sens` will be recorded on the next run.
+> **Note on Official PinPoint CSV**: Both `pp_bge_zs.json` and `pp_qwen3_zs.json` were generated, while the trailing `pinpoint-dataset/evaluate.py` call failed due to a missing `--ground_truth` flag (fixed in commit `4cfec0f`).
+
+---
+
+## Phase 1b: `Qwen3-VL-Embedding-2B` (2×GPU, Official System Prompt + `pinpoint-dataset/evaluate.py`)
+
+- **Kernel**: `ieltsmater/improve-pinpoint-qwen3-official` (`2x T4 GPU`, `add_generation_prompt=True`, `system` instruction).
+- **Dataset**: Same `1,000` stratified PinPoint queries (`seed=42`).
+- **Runtime / Hardware**: `4,773.8s` total (`4.50 img/s`, **2.02× speedup** over 1 GPU), Peak VRAM `7.03 GB`.
+
+### Official PinPoint Metrics (`pp_qwen3_zs_official.csv`)
+
+| Metric | Value | Notes |
+| :--- | :---: | :--- |
+| **Precision@1 (Hit@1)** | 0.3400 (34.0%) | Quick eval `mAP@1 = 0.3400` |
+| **Precision@5 / Precision@10** | 0.2804 / 0.2262 | |
+| **Recall@1 / Recall@5 / Recall@10 / Recall@50** | 0.0550 / 0.1886 / 0.2863 / 0.4895 | Quick eval: `0.0565 / 0.1930 / 0.2928 / 0.5027` (`Hit@50 = 0.772`) |
+| **mAP@10** | 0.2264 | Quick eval: `0.2298` |
+| **mAP@10_noNeg** | 0.2609 | **+15.28%** (`+0.0346`) if hard negatives are removed |
+| **NegRecall@1 / @5 / @10 / @50** | 0.1940 / 0.1793 / **0.1724** / 0.1873 | Explicit hard negatives remain a key failure mode |
+| **ling_sens_std / ling_sens_range** | 0.0512 / 0.1118 | Paraphrase sensitivity |
+
+> **Prompt Finding**: The earlier `user`-turn prompt (`add_generation_prompt=False`, `"Find the target image matching this modification: ..."`) outperformed the `system` + `add_generation_prompt=True` prompt (`Hit@1`: `0.3560` vs `0.3400`, `mAP@10`: `0.2373` vs `0.2298`). Default prompt in `ml/config.py` and `ml/retriever.py` was reverted to the stronger `user`-turn format in commit `6c1e580`.
 
 ---
 
