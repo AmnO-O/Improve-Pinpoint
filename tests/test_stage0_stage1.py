@@ -208,7 +208,7 @@ def test_qwen3_retriever_official_prompt_mrl_and_embedding_cache(tmp_path):
     g_emb = retriever.encode_gallery_paths([data.gallery[i] for i in g_ids], batch_size=2)
     assert g_emb.shape == (5, 8)
     assert torch.allclose(g_emb.norm(dim=-1), torch.ones(5), atol=1e-5)
-    assert all(conv[0]["role"] == "system" and add_gen is True for conv, add_gen in proc.calls)
+    assert all(conv[0]["role"] == "user" and add_gen is False for conv, add_gen in proc.calls)
 
     q_emb = retriever.encode_queries(data.queries, data.gallery, batch_size=2, mode="composed")
     assert q_emb.shape == (2, 8)

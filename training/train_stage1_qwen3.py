@@ -73,8 +73,8 @@ def all_gather_with_grad(tensor: torch.Tensor) -> torch.Tensor:
     return torch.cat(gathered, dim=0)
 
 
-def _prepare_qwen3_inputs(processor, conversations, pil_images, device):
-    texts = [processor.apply_chat_template(c, tokenize=False, add_generation_prompt=True) for c in conversations]
+def _prepare_qwen3_inputs(processor, conversations, pil_images, device, add_generation_prompt=False):
+    texts = [processor.apply_chat_template(c, tokenize=False, add_generation_prompt=add_generation_prompt) for c in conversations]
     flat_images = [img for imgs in pil_images for img in imgs]
     raw = processor(text=texts, images=flat_images if flat_images else None, padding=True, return_tensors="pt")
     return {k: v.to(device) if hasattr(v, "to") else v for k, v in raw.items()}
@@ -135,11 +135,8 @@ def evaluate_pinpoint_dev(model, processor, dev_data, device, embed_dim=2048, ba
         for p in paths:
             with Image.open(p) as im:
                 imgs.append([im.convert("RGB")])
-            convs.append([
-                {"role": "system", "content": [{"type": "text", "text": qcfg.gallery_instruction}]},
-                {"role": "user", "content": [{"type": "image"}]},
-            ])
-        return _forward_qwen3_emb(model, _prepare_qwen3_inputs(processor, convs, imgs, device), embed_dim).cpu()
+            convs.append([{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": qcfg.gallery_instruction}]}])
+        return _forward_qwen3_emb(model, _prepare_qwen3_inputs(processor, convs, imgs, device, qcfg.add_generation_prompt), embed_dim).cpu()
 
     g_emb = torch.cat([_enc_imgs([dev_data.gallery[i] for i in g_ids[s:s + batch_size]]) for s in range(0, len(g_ids), batch_size)], dim=0)
     q_embs = []
@@ -151,13 +148,10 @@ def evaluate_pinpoint_dev(model, processor, dev_data, device, embed_dim=2048, ba
                 with Image.open(dev_data.gallery[ref]) as im:
                     q_imgs.append(im.convert("RGB"))
                 content.append({"type": "image"})
-            content.append({"type": "text", "text": q.instruction})
+            content.append({"type": "text", "text": f"{qcfg.query_instruction}{q.instruction}"})
             imgs.append(q_imgs)
-            convs.append([
-                {"role": "system", "content": [{"type": "text", "text": qcfg.query_instruction}]},
-                {"role": "user", "content": content},
-            ])
-        q_embs.append(_forward_qwen3_emb(model, _prepare_qwen3_inputs(processor, convs, imgs, device), embed_dim).cpu())
+            convs.append([{"role": "user", "content": content}])
+        q_embs.append(_forward_qwen3_emb(model, _prepare_qwen3_inputs(processor, convs, imgs, device, qcfg.add_generation_prompt), embed_dim).cpu())
     q_emb = torch.cat(q_embs, dim=0)
 
     search = VectorSearch(g_ids, g_emb.to(device))
@@ -228,24 +222,18 @@ def main():
                 with Image.open(train_data.gallery[ref]) as im:
                     q_imgs.append(im.convert("RGB"))
                 content.append({"type": "image"})
-            content.append({"type": "text", "text": q.instruction})
+            content.append({"type": "text", "text": f"{qcfg.query_instruction}{q.instruction}"})
             imgs.append(q_imgs)
-            convs.append([
-                {"role": "system", "content": [{"type": "text", "text": qcfg.query_instruction}]},
-                {"role": "user", "content": content},
-            ])
-        return _forward_qwen3_emb(model, _prepare_qwen3_inputs(processor, convs, imgs, device), qcfg.embed_dim)
+            convs.append([{"role": "user", "content": content}])
+        return _forward_qwen3_emb(model, _prepare_qwen3_inputs(processor, convs, imgs, device, qcfg.add_generation_prompt), qcfg.embed_dim)
 
     def _enc_targets(t_ids):
         convs, imgs = [], []
         for tid in t_ids:
             with Image.open(train_data.gallery[tid]) as im:
                 imgs.append([im.convert("RGB")])
-            convs.append([
-                {"role": "system", "content": [{"type": "text", "text": qcfg.gallery_instruction}]},
-                {"role": "user", "content": [{"type": "image"}]},
-            ])
-        return _forward_qwen3_emb(model, _prepare_qwen3_inputs(processor, convs, imgs, device), qcfg.embed_dim)
+            convs.append([{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": qcfg.gallery_instruction}]}])
+        return _forward_qwen3_emb(model, _prepare_qwen3_inputs(processor, convs, imgs, device, qcfg.add_generation_prompt), qcfg.embed_dim)
 
     for step in range(args.steps):
         model.train()

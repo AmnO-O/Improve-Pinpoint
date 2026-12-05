@@ -158,8 +158,10 @@ class Qwen3VLRetriever(nn.Module):
         model,
         processor,
         embed_dim: int = 2048,
-        query_instruction: str = "Retrieve the target image that matches the reference image(s) and modification instruction.",
+        query_instruction: str = "Find the target image matching this modification: ",
         gallery_instruction: str = "Represent this image for retrieval.",
+        use_system_prompt: bool = False,
+        add_generation_prompt: bool = False,
     ):
         super().__init__()
         self.model = model
@@ -167,6 +169,8 @@ class Qwen3VLRetriever(nn.Module):
         self.embed_dim = embed_dim
         self.query_instruction = query_instruction
         self.gallery_instruction = gallery_instruction
+        self.use_system_prompt = use_system_prompt
+        self.add_generation_prompt = add_generation_prompt
 
     @classmethod
     def from_pretrained(
@@ -174,8 +178,10 @@ class Qwen3VLRetriever(nn.Module):
         model_name: str = "Qwen/Qwen3-VL-Embedding-2B",
         device: str = "cuda",
         embed_dim: int = 2048,
-        query_instruction: str = "Retrieve the target image that matches the reference image(s) and modification instruction.",
+        query_instruction: str = "Find the target image matching this modification: ",
         gallery_instruction: str = "Represent this image for retrieval.",
+        use_system_prompt: bool = False,
+        add_generation_prompt: bool = False,
     ):
         from transformers import AutoModel, AutoProcessor
 
@@ -185,7 +191,11 @@ class Qwen3VLRetriever(nn.Module):
         if hasattr(processor, "tokenizer"):
             processor.tokenizer.padding_side = "left"
         model = AutoModel.from_pretrained(model_name, torch_dtype=dtype, trust_remote_code=True).to(target_device)
-        return cls(model, processor, embed_dim=embed_dim, query_instruction=query_instruction, gallery_instruction=gallery_instruction)
+        return cls(
+            model, processor, embed_dim=embed_dim,
+            query_instruction=query_instruction, gallery_instruction=gallery_instruction,
+            use_system_prompt=use_system_prompt, add_generation_prompt=add_generation_prompt,
+        )
 
     @property
     def device(self):
@@ -193,7 +203,7 @@ class Qwen3VLRetriever(nn.Module):
 
     def _encode_conversations(self, conversations, pil_images):
         texts = [
-            self.processor.apply_chat_template(conv, tokenize=False, add_generation_prompt=True)
+            self.processor.apply_chat_template(conv, tokenize=False, add_generation_prompt=self.add_generation_prompt)
             for conv in conversations
         ]
         flat_images = [img for imgs in pil_images for img in imgs]
@@ -223,10 +233,15 @@ class Qwen3VLRetriever(nn.Module):
             for p in batch_paths:
                 with Image.open(p) as im:
                     imgs.append([im.convert("RGB")])
-                convs.append([
-                    {"role": "system", "content": [{"type": "text", "text": self.gallery_instruction}]},
-                    {"role": "user", "content": [{"type": "image"}]},
-                ])
+                if self.use_system_prompt:
+                    convs.append([
+                        {"role": "system", "content": [{"type": "text", "text": self.gallery_instruction}]},
+                        {"role": "user", "content": [{"type": "image"}]},
+                    ])
+                else:
+                    convs.append([
+                        {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": self.gallery_instruction}]},
+                    ])
             chunks.append(self._encode_conversations(convs, imgs).cpu())
         return torch.cat(chunks, dim=0)
 
@@ -246,12 +261,16 @@ class Qwen3VLRetriever(nn.Module):
                             q_imgs.append(im.convert("RGB"))
                         content.append({"type": "image"})
                 if mode != "image":
-                    content.append({"type": "text", "text": q.instruction})
+                    txt = q.instruction if self.use_system_prompt else f"{self.query_instruction}{q.instruction}"
+                    content.append({"type": "text", "text": txt})
                 imgs.append(q_imgs)
-                convs.append([
-                    {"role": "system", "content": [{"type": "text", "text": self.query_instruction}]},
-                    {"role": "user", "content": content},
-                ])
+                if self.use_system_prompt:
+                    convs.append([
+                        {"role": "system", "content": [{"type": "text", "text": self.query_instruction}]},
+                        {"role": "user", "content": content},
+                    ])
+                else:
+                    convs.append([{"role": "user", "content": content}])
             chunks.append(self._encode_conversations(convs, imgs).cpu())
         return torch.cat(chunks, dim=0)
 

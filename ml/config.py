@@ -11,8 +11,10 @@ DEFAULT_QWEN3_MODEL_NAME = "Qwen/Qwen3-VL-Embedding-2B"
 class Qwen3ModelConfig:
     name: str = DEFAULT_QWEN3_MODEL_NAME
     embed_dim: int = 2048  # MRL supports 64..2048
-    query_instruction: str = "Retrieve the target image that matches the reference image(s) and modification instruction."
+    query_instruction: str = "Find the target image matching this modification: "
     gallery_instruction: str = "Represent this image for retrieval."
+    use_system_prompt: bool = False
+    add_generation_prompt: bool = False
     dtype: str = "float16"
 
 
