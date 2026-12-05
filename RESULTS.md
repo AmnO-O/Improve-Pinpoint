@@ -57,6 +57,28 @@
 
 ---
 
+## Phase 2: `Qwen3-VL-Embedding-2B + PEFT LoRA` (Trained on CIRR, Evaluated on PinPoint 1,000q)
+
+- **Training Kernel**: `ieltsmater/improve-pinpoint-qwen3-lora` (`r=16, alpha=32, dropout=0.05`, `lr=2e-5`, `fp32` InfoNCE + 4 hard negatives, `best_adapter` selected by 200-query PinPoint dev).
+- **Eval Kernel**: `ieltsmater/improve-pinpoint-eval-qwen3-lora` (`2x T4 GPU`, merged LoRA, `2.13B` params).
+- **Runtime / Hardware**: `4,548.6s` (`4.73 img/s`), Peak VRAM `7.03 GB`.
+
+### Official PinPoint Comparison (`pp_qwen3_zs_official.csv` vs `pp_qwen3_lora_official.csv`)
+
+| Metric | Zero-shot (`pp_qwen3_zs`) | **PEFT LoRA (`pp_qwen3_lora`)** | Delta |
+| :--- | :---: | :---: | :---: |
+| **Precision@1 (Hit@1)** | 0.3400 (34.0%) | **0.3750 (37.5%)** | **+0.0350 (+3.5%)** |
+| **Precision@5 / Precision@10** | 0.2804 / 0.2262 | **0.2892 / 0.2272** | **+0.0088 / +0.0010** |
+| **mAP@1 / mAP@5 / mAP@10** | 0.3400 / 0.2490 / 0.2264 | **0.3750 / 0.2610 / 0.2276** | **+0.0350 / +0.0120 / +0.0012** |
+| **NegRecall@1** *(lower is better)* | 0.1940 (19.4%) | **0.0950 (9.5%)** | **-0.0990 (-51% relative!)** |
+| **NegRecall@10** *(lower is better)* | 0.1724 (17.2%) | **0.1137 (11.4%)** | **-0.0587 (-34% relative!)** |
+| **ling_sens_std / range** *(lower is better)* | 0.0512 / 0.1118 | **0.0450 / 0.0994** | **-0.0062 / -0.0124** |
+| **Recall@50** | **0.4895** | 0.4771 | -0.0124 |
+
+> **Takeaway**: PEFT LoRA with `fp32` InfoNCE + CIRR hard negatives dramatically cut Top-1 hard-negative confusion in half (`NegRecall@1`: `19.4% -> 9.5%`), improved paraphrase robustness (`ling_sens_std`: `0.0512 -> 0.0450`), and pushed `Precision@1` to **37.5%** while staying at `2.13B` parameters.
+
+---
+
 ## Architecture Decision (Decision Gate 1)
 
 - **`BAAI/BGE-VL-large` is insufficient as Stage 1 for PinPoint**: At 21,503 gallery images with realistic category proportions (Swap, 2-image Composition, Negation, and hard negatives), `BGE-VL-large` only reaches `Hit@50 = 12.5%` and `mAP@10 = 0.0059`. A Stage 2 reranker cannot recover targets that never enter Stage 1 top-50.
