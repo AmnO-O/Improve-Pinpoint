@@ -79,6 +79,26 @@
 
 ---
 
+## Phase 3a: Stage 2 `Qwen3-VL-Reranker-2B` + Stage 3 Score Fusion (200 PinPoint Queries, Top-20)
+
+- **Kernel**: `ieltsmater/improve-pinpoint-stage2-rerank-v2` (`2x T4 GPU`, `logits_to_keep=1`, `max_pixels=448*448`, `batch_size=2`).
+- **Stage 1 Candidates**: `Qwen3-VL-Embedding-2B + PEFT LoRA` (`2.13B`).
+- **Stage 2 Reranker**: `Qwen/Qwen3-VL-Reranker-2B` (`2.13B`, total `4.26B`), `495.7s` total (`2.48s/query`).
+
+### Quantitative Comparison (200 Stratified Queries)
+
+| Configuration | Hit@1 / Precision@1 | mAP@5 | mAP@10 (quick) | mAP@10 (official) | Recall@10 | Hit@5 | Hit@10 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Stage 1 only (`LoRA`)** | 0.4450 (44.5%) | 0.3559 | 0.3200 | — | 0.3799 | 0.705 | 0.770 |
+| **`+ Reranker (α = 0.0)`** | **0.5250 (52.5%)** | 0.4149 | 0.3745 | 0.3681 | 0.4096 | 0.715 | **0.790** |
+| **`+ Score Fusion (α = 0.3)`** | **0.5250 (52.5%)** | **0.4151** | **0.3779** | **0.3713** | **0.4139** | **0.735** | **0.790** |
+| `+ Score Fusion (α = 0.5)` | 0.5050 (50.5%) | 0.4086 | 0.3694 | 0.3630 | 0.4093 | 0.730 | 0.790 |
+| `+ Score Fusion (α = 0.7)` | 0.4850 (48.5%) | 0.3795 | 0.3481 | 0.3417 | 0.3994 | 0.715 | 0.785 |
+
+> **Takeaway**: Adding `Qwen3-VL-Reranker-2B` with Score Fusion (`α = 0.3`) jumped `Precision@1` by **+8.0%** (`44.5% -> 52.5%`) and `mAP@10` by **+0.0579 (+18.1% relative)** in only ~2.5s/query on 2×T4.
+
+---
+
 ## Architecture Decision (Decision Gate 1)
 
 - **`BAAI/BGE-VL-large` is insufficient as Stage 1 for PinPoint**: At 21,503 gallery images with realistic category proportions (Swap, 2-image Composition, Negation, and hard negatives), `BGE-VL-large` only reaches `Hit@50 = 12.5%` and `mAP@10 = 0.0059`. A Stage 2 reranker cannot recover targets that never enter Stage 1 top-50.
