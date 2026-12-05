@@ -12,8 +12,10 @@ from ml.reranker import Qwen3VLReranker
 from ml.retriever import BGERetriever, MultiImageFusion, Qwen3VLRetriever, VectorSearch, last_token_pool
 from training.benchmark_stage1_pinpoint import signature_to_url
 from training.datasets import Query, RetrievalData
+from training.datasets.cirr_public import load_cirr_public
 from training.encode_parallel import shard_dict
 from training.evaluate import evaluate_predictions
+from training.predict_cirr_public import write_submission_zip
 from training.train_stage1 import train_stage1
 from training.train_stage1_qwen3 import fp32_infonce_loss, grad_cache_step
 
@@ -285,3 +287,36 @@ def test_qwen3_reranker_and_score_fusion(tmp_path):
     # alpha=1.0 preserves Stage 1 order
     s1_only = fuse_and_rerank(["g1", "g2"], [0.9, 0.8], [probs[1], probs[0]], alpha=1.0, tail_ids=["g3"])
     assert s1_only == ["g1", "g2", "g3"]
+
+
+def test_cirr_public_loader_and_submission_zip(tmp_path):
+    import csv, io, json, zipfile
+
+    img_dir = tmp_path / "imgs" / "dev"
+    img_dir.mkdir(parents=True)
+    Image.new("RGB", (8, 8), color=(10, 20, 30)).save(img_dir / "a.png")
+    Image.new("RGB", (8, 8), color=(40, 50, 60)).save(img_dir / "b.png")
+
+    inner_buf = io.BytesIO()
+    with zipfile.ZipFile(inner_buf, "w") as izf:
+        izf.writestr("queries.csv", "input_id,instruction,reference_image_id,reference_image_id_2\ncirr:val:q:1,make red,cirr:img:a,\ncirr:val:q:2,empty,cirr:img:b,\n")
+        izf.writestr("images.csv", "image_id,location\ncirr:img:a,dev/a.png\ncirr:img:b,dev/b.png\n")
+    outer_zip = tmp_path / "cirr-public-data.zip"
+    with zipfile.ZipFile(outer_zip, "w") as ozf:
+        ozf.writestr("public-inputs.zip", inner_buf.getvalue())
+
+    data = load_cirr_public(outer_zip, tmp_path / "imgs")
+    assert len(data.queries) == 2 and data.queries[0].query_id == "cirr:val:q:1"
+    assert data.gallery["cirr:img:a"].is_file()
+
+    csv_path = tmp_path / "submission.csv"
+    zip_path = tmp_path / "submission.zip"
+    write_submission_zip({"cirr:val:q:1": ["cirr:img:b"], "cirr:val:q:2": []}, data.queries, csv_path, zip_path)
+
+    with csv_path.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.reader(fh))
+    assert rows[0] == ["input_id", "image_ids"]
+    assert rows[1] == ["cirr:val:q:1", json.dumps(["cirr:img:b"])]
+    assert rows[2] == ["cirr:val:q:2", "[]"]
+    with zipfile.ZipFile(zip_path) as zf:
+        assert zf.namelist() == ["submission.csv"]
