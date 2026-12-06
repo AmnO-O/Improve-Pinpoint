@@ -99,6 +99,28 @@
 
 ---
 
+## Phase 3b: Official `CIRR-Public` Submission Results (4,181 Queries)
+
+- **Kernel**: `ieltsmater/improve-pinpoint-cirr-public-sub` (`2x T4 GPU`).
+- **Pipeline**: Stage 1 `Qwen3-VL-Embedding-2B + PEFT LoRA` (`best_adapter`) $\rightarrow$ Stage 2 `Qwen3-VL-Reranker-2B` (`Top-20`) $\rightarrow$ Stage 3 `Score Fusion (α = 0.3)`.
+
+### Official Leaderboard Scores vs. Initial Baseline (`BGE-VL-large` Zero-Shot)
+
+| Metric | `BGE-VL-large` Zero-Shot (CIRR val) | **`Qwen3-VL LoRA + Rerank + Fusion (α = 0.3)`** | Delta |
+| :--- | :---: | :---: | :---: |
+| **mAP@1 / Recall@1** | 0.426214 (42.62%) | **0.541736 (54.17%)** | **+0.115522 (+11.55%)** |
+| **mAP@5** | 0.543459 | **0.656653** | **+0.113194** |
+| **Recall@5** | 0.734035 (73.40%) | **0.835924 (83.59%)** | **+0.101889 (+10.19%)** |
+| **mAP@10** | 0.555855 | **0.665336** | **+0.109481** |
+| **Recall@10** | 0.825879 (82.59%) | **0.899067 (89.91%)** | **+0.073188 (+7.32%)** |
+| **mAP@25** | 0.561530 | **0.668010** | **+0.106480** |
+| **Recall@25** | 0.913657 (91.37%) | **0.941402 (94.14%)** | **+0.027745 (+2.77%)** |
+| **mAP@50** | 0.562611 | **0.668858** | **+0.106247** |
+| **Recall@50** | 0.950729 (95.07%) | **0.970342 (97.03%)** | **+0.019613 (+1.96%)** |
+| **`overall_score`** | — | **0.701855** | — |
+
+---
+
 ## Architecture Decision (Decision Gate 1)
 
 - **`BAAI/BGE-VL-large` is insufficient as Stage 1 for PinPoint**: At 21,503 gallery images with realistic category proportions (Swap, 2-image Composition, Negation, and hard negatives), `BGE-VL-large` only reaches `Hit@50 = 12.5%` and `mAP@10 = 0.0059`. A Stage 2 reranker cannot recover targets that never enter Stage 1 top-50.
