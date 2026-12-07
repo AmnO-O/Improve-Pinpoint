@@ -39,6 +39,7 @@ def main():
     parser.add_argument("--parquet", default="pinpoint-dataset/pinpoint_licensed.parquet")
     parser.add_argument("--image-dir", default="/tmp/pinpoint_images")
     parser.add_argument("--out-dir", default="checkpoints/stage2_rerank")
+    parser.add_argument("--reranker-model", default=None, help="Override Stage 2 HF model (e.g. OpenGVLab/InternVL3-1B-hf)")
     parser.add_argument("--max-queries", type=int, default=200)
     parser.add_argument("--top-c", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=4)
@@ -74,6 +75,8 @@ def main():
         torch.cuda.empty_cache()
 
     rcfg = RerankerConfig(top_c=args.top_c, batch_size=args.batch_size)
+    if args.reranker_model:
+        rcfg.name = args.reranker_model
     num_gpus = torch.cuda.device_count() if torch.device(args.device).type == "cuda" else 0
     t0 = time.perf_counter()
     probs_map = {}

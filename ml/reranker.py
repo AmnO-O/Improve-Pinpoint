@@ -46,7 +46,10 @@ class Qwen3VLReranker(nn.Module):
 
         target_device = torch.device(device)
         dtype = torch.float16 if target_device.type == "cuda" else torch.float32
-        processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True, max_pixels=max_pixels)
+        try:
+            processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True, max_pixels=max_pixels)
+        except TypeError:
+            processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True)
         tokenizer = getattr(processor, "tokenizer", processor)
         tokenizer.padding_side = "left"
 
