@@ -320,3 +320,60 @@ def test_cirr_public_loader_and_submission_zip(tmp_path):
     assert rows[2] == ["cirr:val:q:2", "[]"]
     with zipfile.ZipFile(zip_path) as zf:
         assert zf.namelist() == ["submission.csv"]
+
+
+def test_lighton_listwise_reranker_and_sliding_window(tmp_path):
+    from unittest.mock import patch
+    from PIL import Image
+    import torch
+    from ml.pipeline import fuse_and_rerank
+    from ml.reranker import LightOnListwiseReranker, load_stage2_reranker, parse_listwise_ranking
+
+    assert parse_listwise_ranking("[2] > [4] > [1] > [3]", 4) == [1, 3, 0, 2]
+    assert parse_listwise_ranking("best is [3] then [1]", 4) == [2, 0, 1, 3]
+
+    class _FakeTok:
+        def decode(self, ids, skip_special_tokens=True):
+            n = int(ids[0].item())
+            return " > ".join(f"[{i}]" for i in range(n, 0, -1))
+
+    class _FakeProc:
+        tokenizer = _FakeTok()
+
+        def apply_chat_template(self, conv, tokenize=False, add_generation_prompt=True):
+            return f"prompt:{len(conv[0]['content'])}"
+
+        def __call__(self, text, images, padding=True, return_tensors="pt"):
+            # Encode candidate count = len(images) - 1 (1 ref image) into generated token
+            return {"input_ids": torch.tensor([[10, 11]]), "num_cands": len(images) - 1}
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.p = torch.nn.Parameter(torch.zeros(1))
+
+        def generate(self, input_ids, num_cands=4, **kwargs):
+            return torch.tensor([[10, 11, num_cands]])
+
+    ref = tmp_path / "ref.png"
+    Image.new("RGB", (8, 8), (10, 20, 30)).save(ref)
+    cands = []
+    for i in range(6):
+        p = tmp_path / f"c{i}.png"
+        Image.new("RGB", (8, 8), (i * 20, 0, 0)).save(p)
+        cands.append(p)
+
+    reranker = LightOnListwiseReranker(_FakeModel(), _FakeProc(), window_size=4, stride=2)
+    scores = reranker.score_candidates([ref], "change color", cands)
+    assert len(scores) == 6
+    assert all(0.0 < s < 1.0 for s in scores)
+    assert len(set(scores)) == 6
+    # Window [2:6] reverses [2,3,4,5]->[5,4,3,2], then [0:4] reverses [0,1,5,4]->[4,5,1,0]
+    assert max(range(6), key=lambda i: scores[i]) == 4
+
+    fused = fuse_and_rerank([f"c{i}" for i in range(6)], [1.0 - 0.1 * i for i in range(6)], scores, alpha=0.0)
+    assert fused[0] == "c4"
+
+    with patch.object(LightOnListwiseReranker, "from_pretrained", return_value="ok") as m:
+        assert load_stage2_reranker("lightonai/LightOn-rerank-LW-0.8B", device="cpu") == "ok"
+        m.assert_called_once()

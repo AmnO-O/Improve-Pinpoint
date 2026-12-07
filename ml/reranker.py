@@ -1,4 +1,5 @@
-"""Stage 2: Qwen3-VL-Reranker-2B pointwise multimodal reranker using yes/no logit scoring."""
+"""Stage 2: Multimodal rerankers (pointwise Qwen3/InternVL3 and listwise LightOn-rerank-LW)."""
+import re
 from PIL import Image
 import torch
 from torch import nn
@@ -120,3 +121,139 @@ class Qwen3VLReranker(nn.Module):
             scores.extend(probs.cpu().tolist())
 
         return scores
+
+
+def parse_listwise_ranking(text: str, num_candidates: int) -> list[int]:
+    """Parse permutation like '[2] > [4] > [1] > [3]' into 0-based indices, preserving fallback order."""
+    raw = re.findall(r"\[(\d+)\]", text) or re.findall(r"\b(\d+)\b", text)
+    seen = set()
+    order = []
+    for tok in raw:
+        idx = int(tok) - 1
+        if 0 <= idx < num_candidates and idx not in seen:
+            seen.add(idx)
+            order.append(idx)
+    for idx in range(num_candidates):
+        if idx not in seen:
+            order.append(idx)
+    return order
+
+
+class LightOnListwiseReranker(nn.Module):
+    """Sliding-window generative listwise reranker for lightonai/LightOn-rerank-LW-*."""
+
+    def __init__(self, model, processor, window_size: int = 4, stride: int = 2, max_new_tokens: int = 64):
+        super().__init__()
+        self.model = model
+        self.processor = processor
+        self.window_size = window_size
+        self.stride = stride
+        self.max_new_tokens = max_new_tokens
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        model_name: str = "lightonai/LightOn-rerank-LW-0.8B",
+        device: str = "cuda",
+        window_size: int = 4,
+        stride: int = 2,
+        max_pixels: int = 448 * 448,
+    ):
+        from transformers import AutoModelForImageTextToText, AutoProcessor
+
+        target_device = torch.device(device)
+        dtype = torch.float16 if target_device.type == "cuda" else torch.float32
+        try:
+            processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True, max_pixels=max_pixels)
+        except TypeError:
+            processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True)
+        model = AutoModelForImageTextToText.from_pretrained(
+            model_name, torch_dtype=dtype, trust_remote_code=True
+        ).to(target_device)
+        model.eval()
+        return cls(model, processor, window_size=window_size, stride=stride)
+
+    @property
+    def device(self):
+        return next(self.model.parameters()).device
+
+    def build_window_conversation(self, instruction_text: str, num_refs: int, num_cands: int):
+        user_content = [{"type": "text", "text": "Query reference image(s) and modification instruction:\n"}]
+        for _ in range(num_refs):
+            user_content.append({"type": "image"})
+        user_content.append({"type": "text", "text": f"\nInstruction: {instruction_text}\n\nCandidates:\n"})
+        for i in range(1, num_cands + 1):
+            user_content.append({"type": "text", "text": f"[{i}] "})
+            user_content.append({"type": "image"})
+        labels = " > ".join(f"[{i}]" for i in range(1, num_cands + 1))
+        user_content.append({
+            "type": "text",
+            "text": f"\nRank all {num_cands} candidates from most relevant to least relevant in the format {labels}.",
+        })
+        return [{"role": "user", "content": user_content}]
+
+    @torch.inference_mode()
+    def _rank_window(self, ref_imgs: list, instruction_text: str, cand_imgs: list) -> list[int]:
+        conv = self.build_window_conversation(instruction_text, len(ref_imgs), len(cand_imgs))
+        prompt_text = self.processor.apply_chat_template(conv, tokenize=False, add_generation_prompt=True)
+        raw = self.processor(
+            text=[prompt_text],
+            images=ref_imgs + cand_imgs,
+            padding=True,
+            return_tensors="pt",
+        )
+        inputs = {k: v.to(self.device) if hasattr(v, "to") else v for k, v in raw.items()}
+        out_ids = self.model.generate(**inputs, max_new_tokens=self.max_new_tokens, do_sample=False)
+        gen_ids = out_ids[0, inputs["input_ids"].shape[1]:]
+        tokenizer = getattr(self.processor, "tokenizer", self.processor)
+        text = tokenizer.decode(gen_ids, skip_special_tokens=True)
+        return parse_listwise_ranking(text, len(cand_imgs))
+
+    @torch.inference_mode()
+    def score_candidates(self, ref_paths, instruction_text: str, candidate_paths, batch_size: int = 1) -> list[float]:
+        """Run bottom-to-top sliding-window listwise reranking and return scores in (0, 1)."""
+        self.eval()
+        n = len(candidate_paths)
+        if n <= 1:
+            return [0.5] * n
+
+        ref_imgs = []
+        for p in ref_paths:
+            with Image.open(p) as im:
+                ref_imgs.append(im.convert("RGB"))
+        cand_imgs = []
+        for p in candidate_paths:
+            with Image.open(p) as im:
+                cand_imgs.append(im.convert("RGB"))
+
+        order = list(range(n))
+        end = n
+        while True:
+            start = max(0, end - self.window_size)
+            window = order[start:end]
+            if len(window) >= 2:
+                perm = self._rank_window(ref_imgs, instruction_text, [cand_imgs[i] for i in window])
+                order[start:end] = [window[p] for p in perm]
+            if start == 0:
+                break
+            end -= self.stride
+
+        scores = [0.0] * n
+        for rank, orig_idx in enumerate(order):
+            scores[orig_idx] = 1.0 - (rank + 1) / (n + 1)
+        return scores
+
+
+def load_stage2_reranker(
+    model_name: str,
+    device: str = "cuda",
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+    instruct: str = DEFAULT_INSTRUCT,
+):
+    """Dispatch pointwise (Qwen3/InternVL3) vs listwise (LightOn-rerank-LW) Stage 2 reranker."""
+    lower = model_name.lower()
+    if "lighton" in lower and "-lw-" in lower:
+        return LightOnListwiseReranker.from_pretrained(model_name, device=device)
+    return Qwen3VLReranker.from_pretrained(
+        model_name, device=device, system_prompt=system_prompt, instruct=instruct
+    )

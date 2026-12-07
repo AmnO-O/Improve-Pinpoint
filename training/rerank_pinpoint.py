@@ -9,7 +9,7 @@ import torch
 
 from ml.config import Qwen3ModelConfig, RerankerConfig
 from ml.pipeline import fuse_and_rerank, save_pinpoint_json
-from ml.reranker import Qwen3VLReranker
+from ml.reranker import load_stage2_reranker
 from ml.retriever import Qwen3VLRetriever, VectorSearch
 from training.benchmark_stage1_pinpoint import prepare_pinpoint_subset
 from training.evaluate import evaluate_predictions
@@ -19,7 +19,7 @@ def _rerank_worker(rank: int, world_size: int, rcfg: RerankerConfig, q_items: li
                    gallery: dict, cand_map: dict, s1_scores_map: dict, out_dir: str):
     device = f"cuda:{rank}"
     torch.cuda.set_device(rank)
-    reranker = Qwen3VLReranker.from_pretrained(
+    reranker = load_stage2_reranker(
         rcfg.name, device=device, system_prompt=rcfg.system_prompt, instruct=rcfg.instruct
     )
     sub_qs = q_items[rank::world_size]
@@ -89,7 +89,7 @@ def main():
             probs_map.update(payload["probs"])
         s2_params = payload["params"]
     else:
-        reranker = Qwen3VLReranker.from_pretrained(rcfg.name, device=args.device, system_prompt=rcfg.system_prompt, instruct=rcfg.instruct)
+        reranker = load_stage2_reranker(rcfg.name, device=args.device, system_prompt=rcfg.system_prompt, instruct=rcfg.instruct)
         s2_params = sum(p.numel() for p in reranker.parameters())
         for q in data.queries:
             cids = s1_preds[q.query_id][:rcfg.top_c]
