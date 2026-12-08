@@ -141,6 +141,26 @@
 
 ---
 
+## Phase 3d: Stage 2 `lightonai/LightOn-rerank-LW-0.8B + PEFT LoRA` (Trained on CIRR, 200 PinPoint Queries)
+
+- **Kernel**: `ieltsmater/improve-pinpoint-train-stage2-lighton` v8 (`2x T4 GPU` DDP, `300` steps, `grad_accum=8`, `lr=2e-5`, LoRA `r=16, alpha=32` on LLM layers, CIRR `subset_ids` 4-way listwise SFT).
+- **CIRR Val (4-way Top-1)**: **`0.6600` (step 0)** $\rightarrow$ `0.7400` (step 100, 200) $\rightarrow$ **`0.7600` (step 300, +10.0%)**.
+- **PinPoint Eval Runtime**: `1,128.3s` total (`5.64s/query`), total `2.98B` params.
+
+### Quantitative Comparison on PinPoint (200 Stratified Queries, Top-20)
+
+| Configuration | Hit@1 / Precision@1 | mAP@5 (official) | mAP@10 (official) | NegRecall@1 *(lower is better)* | Hit@10 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **LightOn Zero-Shot (`α = 0.3`)** | **0.4950 (49.5%)** | 0.3584 | **0.3304** | 0.1700 *(α=0.0: 0.2400)* | **0.775** |
+| **`LightOn + CIRR LoRA` (`α = 0.0`)** | 0.4200 (42.0%) | 0.3493 | 0.3161 | **0.1300** | 0.765 |
+| **`LightOn + CIRR LoRA` (`α = 0.3`)** | 0.4600 (46.0%) | **0.3622** | 0.3200 | 0.1450 | 0.765 |
+| `LightOn + CIRR LoRA` (`α = 0.5`) | 0.4350 (43.5%) | 0.3562 | 0.3164 | 0.1350 | 0.765 |
+| `LightOn + CIRR LoRA` (`α = 0.7`) | 0.4400 (44.0%) | 0.3551 | 0.3149 | 0.1350 | 0.770 |
+
+> **Takeaway**: Listwise LoRA SFT on single-image CIRR boosted in-domain CIRR 4-way Top-1 accuracy by **+10.0%** (`66.0% -> 76.0%`) and cut PinPoint top-1 hard-negative confusion (`NegRecall@1`: `0.2400 -> 0.1300` at `α = 0.0`), but overfit to CIRR's single-image distribution and reduced PinPoint `Precision@1` (`49.5% -> 46.0%`). `Qwen3-VL-Reranker-2B` (`52.5%`, `mAP@10 = 0.3713`, `2.48s/q`) remains the strongest Stage 2 reranker for PinPoint.
+
+---
+
 ## Architecture Decision (Decision Gate 1)
 
 - **`BAAI/BGE-VL-large` is insufficient as Stage 1 for PinPoint**: At 21,503 gallery images with realistic category proportions (Swap, 2-image Composition, Negation, and hard negatives), `BGE-VL-large` only reaches `Hit@50 = 12.5%` and `mAP@10 = 0.0059`. A Stage 2 reranker cannot recover targets that never enter Stage 1 top-50.
