@@ -1,10 +1,14 @@
 """Stage 2 PEFT LoRA listwise SFT trainer for lightonai/LightOn-rerank-LW-0.8B on CIRR."""
 import argparse
+from contextlib import nullcontext
 import json
+import os
 import random
 from pathlib import Path
 from PIL import Image
 import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.nn.utils import clip_grad_norm_
 
 from ml.reranker import LightOnListwiseReranker
@@ -118,17 +122,27 @@ def main():
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
 
-    seed_everything(args.seed)
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    if world_size > 1:
+        torch.cuda.set_device(local_rank)
+        dist.init_process_group("nccl")
+        device = torch.device(f"cuda:{local_rank}")
+    else:
+        device = torch.device(args.device)
+
+    seed_everything(args.seed + rank)
     out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if rank == 0:
+        out_dir.mkdir(parents=True, exist_ok=True)
 
     train_data = load_cirr(args.cirr_root, split="train")
-    val_data = load_cirr(args.cirr_root, split="val")
+    val_data = load_cirr(args.cirr_root, split="val") if rank == 0 else None
     train_gallery_ids = sorted(train_data.gallery.keys())
 
     from transformers import AutoModelForImageTextToText, AutoProcessor
 
-    device = torch.device(args.device)
     dtype = torch.float16 if device.type == "cuda" else torch.float32
     try:
         processor = AutoProcessor.from_pretrained(args.model_name, trust_remote_code=True, max_pixels=args.max_pixels)
@@ -138,27 +152,35 @@ def main():
     base_model = AutoModelForImageTextToText.from_pretrained(
         args.model_name, torch_dtype=dtype, trust_remote_code=True
     ).to(device)
-    model = apply_causal_lora(base_model)
-    model.train()
+    raw_model = apply_causal_lora(base_model)
+    raw_model.train()
+    model = DDP(raw_model, device_ids=[local_rank], find_unused_parameters=False) if world_size > 1 else raw_model
 
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.01)
     scheduler = make_warmup_cosine_scheduler(optimizer, args.steps, warmup_ratio=0.05)
 
-    zs_top1 = evaluate_cirr_listwise_top1(model, processor, val_data, max_queries=args.eval_queries, seed=args.seed)
-    print(f"Zero-shot CIRR val Top-1 (4-way): {zs_top1:.4f}")
-    best_top1 = zs_top1
-    model.save_pretrained(out_dir / "best_adapter")
-    processor.save_pretrained(out_dir / "best_adapter")
+    zs_top1 = 0.0
+    best_top1 = 0.0
+    history = []
+    if rank == 0:
+        zs_top1 = evaluate_cirr_listwise_top1(raw_model, processor, val_data, max_queries=args.eval_queries, seed=args.seed)
+        print(f"Zero-shot CIRR val Top-1 (4-way): {zs_top1:.4f} (world_size={world_size})")
+        best_top1 = zs_top1
+        history.append({"step": 0, "val_top1": zs_top1})
+        raw_model.save_pretrained(out_dir / "best_adapter")
+        processor.save_pretrained(out_dir / "best_adapter")
+    if world_size > 1:
+        dist.barrier()
 
-    rng = random.Random(args.seed)
-    history = [{"step": 0, "val_top1": zs_top1}]
+    rng = random.Random(args.seed + rank)
+    local_accum = max(1, args.grad_accum // world_size)
     running_loss = 0.0
     optimizer.zero_grad(set_to_none=True)
 
     for step in range(1, args.steps + 1):
         step_loss = 0.0
-        for _ in range(args.grad_accum):
+        for accum_idx in range(local_accum):
             q = rng.choice(train_data.queries)
             ref_ids, instr, cand_ids, _, target_text = build_cirr_listwise_sample(
                 q, train_gallery_ids, window_size=4, rng=rng
@@ -167,9 +189,11 @@ def main():
             cand_imgs = [_load_rgb(train_data.gallery[c]) for c in cand_ids]
             batch = build_listwise_sft_example(processor, ref_imgs, instr, cand_imgs, target_text)
             batch = {k: v.to(device) if hasattr(v, "to") else v for k, v in batch.items()}
-            out = model(**batch, return_dict=True)
-            loss = out.loss.float() / args.grad_accum
-            loss.backward()
+            sync_ctx = model.no_sync() if (world_size > 1 and accum_idx < local_accum - 1) else nullcontext()
+            with sync_ctx:
+                out = model(**batch, return_dict=True)
+                loss = out.loss.float() / local_accum
+                loss.backward()
             step_loss += float(loss.detach())
 
         clip_grad_norm_(trainable, 1.0)
@@ -178,24 +202,30 @@ def main():
         optimizer.zero_grad(set_to_none=True)
         running_loss += step_loss
 
-        if step % 25 == 0:
+        if rank == 0 and step % 25 == 0:
             print(f"step={step}/{args.steps} loss={running_loss / 25:.4f} lr={scheduler.get_last_lr()[0]:.2e}")
             running_loss = 0.0
 
         if step % args.eval_every == 0 or step == args.steps:
-            val_top1 = evaluate_cirr_listwise_top1(model, processor, val_data, max_queries=args.eval_queries, seed=args.seed)
-            print(f"[eval step={step}] CIRR val Top-1 (4-way): {val_top1:.4f} (best={best_top1:.4f})")
-            history.append({"step": step, "val_top1": val_top1})
-            if val_top1 >= best_top1:
-                best_top1 = val_top1
-                model.save_pretrained(out_dir / "best_adapter")
-                processor.save_pretrained(out_dir / "best_adapter")
+            if rank == 0:
+                val_top1 = evaluate_cirr_listwise_top1(raw_model, processor, val_data, max_queries=args.eval_queries, seed=args.seed)
+                print(f"[eval step={step}] CIRR val Top-1 (4-way): {val_top1:.4f} (best={best_top1:.4f})")
+                history.append({"step": step, "val_top1": val_top1})
+                if val_top1 >= best_top1:
+                    best_top1 = val_top1
+                    raw_model.save_pretrained(out_dir / "best_adapter")
+                    processor.save_pretrained(out_dir / "best_adapter")
+            if world_size > 1:
+                dist.barrier()
 
-    model.save_pretrained(out_dir / "last_adapter")
-    (out_dir / "train_summary.json").write_text(
-        json.dumps({"zero_shot_val_top1": zs_top1, "best_val_top1": best_top1, "history": history}, indent=2),
-        encoding="utf-8",
-    )
+    if rank == 0:
+        raw_model.save_pretrained(out_dir / "last_adapter")
+        (out_dir / "train_summary.json").write_text(
+            json.dumps({"zero_shot_val_top1": zs_top1, "best_val_top1": best_top1, "history": history}, indent=2),
+            encoding="utf-8",
+        )
+    if world_size > 1:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":
