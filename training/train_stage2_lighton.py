@@ -76,6 +76,9 @@ def build_listwise_sft_example(processor, ref_imgs: list, instruction_text: str,
     target_ids = tokenizer(target_text + eos, add_special_tokens=False, return_tensors="pt")["input_ids"]
 
     prompt_ids = inputs["input_ids"]
+    for key in ("token_type_ids", "mm_token_type_ids"):
+        if key in inputs and isinstance(inputs[key], torch.Tensor) and inputs[key].shape == prompt_ids.shape:
+            inputs[key] = torch.cat([inputs[key], torch.zeros_like(target_ids)], dim=1)
     inputs["input_ids"] = torch.cat([prompt_ids, target_ids], dim=1)
     inputs["attention_mask"] = torch.cat([inputs["attention_mask"], torch.ones_like(target_ids)], dim=1)
     inputs["labels"] = torch.cat([torch.full_like(prompt_ids, -100), target_ids], dim=1)

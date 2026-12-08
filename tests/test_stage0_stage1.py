@@ -413,10 +413,15 @@ def test_lighton_listwise_sft_sample_and_label_masking(tmp_path):
             return "prompt"
 
         def __call__(self, text, images, padding=True, return_tensors="pt"):
-            return {"input_ids": torch.tensor([[1, 2, 3, 4]]), "attention_mask": torch.tensor([[1, 1, 1, 1]])}
+            return {
+                "input_ids": torch.tensor([[1, 2, 3, 4]]),
+                "attention_mask": torch.tensor([[1, 1, 1, 1]]),
+                "mm_token_type_ids": torch.tensor([[0, 1, 1, 0]]),
+            }
 
     img = Image.new("RGB", (8, 8), (0, 0, 0))
     batch = build_listwise_sft_example(_FakeProc(), [img], instr, [img] * 4, target_text)
     assert batch["input_ids"].tolist() == [[1, 2, 3, 4, 101, 102, 103]]
     assert batch["labels"].tolist() == [[-100, -100, -100, -100, 101, 102, 103]]
     assert batch["attention_mask"].tolist() == [[1, 1, 1, 1, 1, 1, 1]]
+    assert batch["mm_token_type_ids"].tolist() == [[0, 1, 1, 0, 0, 0, 0]]
