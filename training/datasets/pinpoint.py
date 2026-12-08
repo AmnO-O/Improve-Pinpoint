@@ -47,7 +47,7 @@ def load_pinpoint(annotations, image_root, gallery_manifest=None):
                 instruction=row["instruction"],
                 positive_ids=positives,
                 negative_ids=negatives,
-                group=str(row.get("category", "default")),
+                group=str(row.get("query_category") or row.get("category") or "default"),
             )
         )
 

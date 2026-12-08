@@ -425,3 +425,51 @@ def test_lighton_listwise_sft_sample_and_label_masking(tmp_path):
     assert batch["labels"].tolist() == [[-100, -100, -100, -100, 101, 102, 103]]
     assert batch["attention_mask"].tolist() == [[1, 1, 1, 1, 1, 1, 1]]
     assert batch["mm_token_type_ids"].tolist() == [[0, 1, 1, 0, 0, 0, 0]]
+
+
+def test_p0_cirr_train_dev_split_and_group_eval():
+    from pathlib import Path
+    from training.datasets import Query, RetrievalData
+    from training.datasets.cirr import split_cirr_train_dev
+    from training.evaluate import evaluate_by_group
+
+    qs = [
+        Query(f"q{i}", ("r1",) if i % 2 == 0 else ("r1", "r2"), "edit", positive_ids=(f"p{i}",), group="Swap" if i < 5 else "Negation")
+        for i in range(10)
+    ]
+    data = RetrievalData(qs, {f"p{i}": Path(f"p{i}.png") for i in range(10)}, "train", "cirr")
+    tr, dv = split_cirr_train_dev(data, dev_size=3, seed=42)
+    assert len(tr.queries) == 7 and len(dv.queries) == 3
+    assert set(q.query_id for q in tr.queries).isdisjoint(q.query_id for q in dv.queries)
+
+    preds = {f"q{i}": [f"p{i}" if i % 2 == 0 else "miss", f"p{i}"] for i in range(10)}
+    bd = evaluate_by_group(preds, qs, ks=(1, 10, 20, 30, 50))
+    assert bd["oracle_hit"]["Hit@20"] == 1.0
+    assert bd["by_num_refs"]["1_image"]["Hit@1"] == 1.0
+    assert bd["by_num_refs"]["2_images"]["Hit@1"] == 0.0
+    assert set(bd["by_category"].keys()) == {"Swap", "Negation"}
+
+
+def test_p1_lce_grad_cache_matches_direct_backward():
+    import random
+    import torch
+    from training.datasets import Query
+    from training.train_stage2_qwen3_lce import grad_cache_lce_step, lce_loss, sample_lce_group
+
+    q = Query("q1", ("r0",), "make red", positive_ids=("p1",), subset_ids=("r0", "p1", "s1", "s2"))
+    group = sample_lce_group(q, ["m1", "m2", "p1", "m3", "m4", "m5", "m6"], ["r0", "p1", "g1", "g2"], num_negatives=7, rng=random.Random(42))
+    assert len(group) == 8 and group[0] == "p1" and "r0" not in group and len(set(group)) == 8
+
+    torch.manual_seed(0)
+    x = torch.randn(8, 6)
+    w_direct = torch.nn.Linear(6, 1)
+    w_cache = torch.nn.Linear(6, 1)
+    w_cache.load_state_dict(w_direct.state_dict())
+
+    loss_direct = lce_loss(w_direct(x).squeeze(-1))
+    loss_direct.backward()
+
+    loss_cache = grad_cache_lce_step(lambda idxs: w_cache(x[idxs]).squeeze(-1), list(range(8)), micro_batch=2)
+    assert abs(loss_cache - float(loss_direct.detach())) < 1e-6
+    assert torch.allclose(w_direct.weight.grad, w_cache.weight.grad, atol=1e-6)
+    assert torch.allclose(w_direct.bias.grad, w_cache.bias.grad, atol=1e-6)

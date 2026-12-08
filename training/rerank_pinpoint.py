@@ -12,7 +12,8 @@ from ml.pipeline import fuse_and_rerank, save_pinpoint_json
 from ml.reranker import load_stage2_reranker
 from ml.retriever import Qwen3VLRetriever, VectorSearch
 from training.benchmark_stage1_pinpoint import prepare_pinpoint_subset
-from training.evaluate import evaluate_predictions
+from training.evaluate import evaluate_by_group, evaluate_predictions
+from training.predict_cirr_public import _stage1_worker
 
 
 def _rerank_worker(rank: int, world_size: int, rcfg: RerankerConfig, q_items: list,
@@ -46,6 +47,8 @@ def main():
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--lora-adapter", default=None)
     parser.add_argument("--reranker-lora", default=None)
+    parser.add_argument("--stage1-cache", default=None, help="Path to load/save Stage 1 candidates (.pt)")
+    parser.add_argument("--stage1-only", action="store_true", help="Only build Stage 1 cache, Oracle Hit@K & breakdown")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--run-official-eval", action="store_true")
@@ -56,30 +59,76 @@ def main():
     data = prepare_pinpoint_subset(Path(args.parquet), Path(args.image_dir), max_queries=args.max_queries, seed=args.seed)
     print(f"Prepared {len(data.queries)} queries, {len(data.gallery)} gallery images")
 
-    # Stage 1 retrieval to get candidate IDs + Stage 1 cosine scores
-    qcfg = Qwen3ModelConfig()
-    s1 = Qwen3VLRetriever.from_pretrained(
-        qcfg.name, device=args.device, embed_dim=qcfg.embed_dim,
-        query_instruction=qcfg.query_instruction, gallery_instruction=qcfg.gallery_instruction,
-        use_system_prompt=qcfg.use_system_prompt, add_generation_prompt=qcfg.add_generation_prompt,
-        lora_adapter=args.lora_adapter,
-    )
-    g_ids = sorted(data.gallery.keys())
-    g_emb = s1.encode_gallery_paths([data.gallery[i] for i in g_ids], batch_size=8)
-    q_emb = s1.encode_queries(data.queries, data.gallery, batch_size=8)
-    search = VectorSearch(g_ids, g_emb.to(args.device))
-    ranked_ids, ranked_scores = search.search(q_emb.to(args.device), k=50, exclude_ids=[set(q.reference_ids) for q in data.queries])
-    s1_preds = {q.query_id: r for q, r in zip(data.queries, ranked_ids)}
-    s1_scores = {q.query_id: s for q, s in zip(data.queries, ranked_scores)}
-    s1_params = sum(p.numel() for p in s1.parameters())
-    del s1
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    # Stage 1 retrieval (load from cache if present, else encode on 1 or 2 GPUs)
+    num_gpus = torch.cuda.device_count() if torch.device(args.device).type == "cuda" else 0
+    cache_path = Path(args.stage1_cache) if args.stage1_cache else None
+    if cache_path and cache_path.is_file():
+        cached = torch.load(cache_path, map_location="cpu", weights_only=True)
+        s1_preds, s1_scores, s1_params = cached["preds"], cached["scores"], cached["stage1_params"]
+        print(f"Loaded Stage 1 cache from {cache_path} ({len(s1_preds)} queries)")
+    else:
+        qcfg = Qwen3ModelConfig()
+        if num_gpus > 1:
+            import torch.multiprocessing as mp
+            gallery_items = sorted(data.gallery.items())
+            mp.spawn(
+                _stage1_worker,
+                args=(num_gpus, qcfg, gallery_items, data.queries, data.gallery, 8, str(out_dir), args.lora_adapter),
+                nprocs=num_gpus, join=True,
+            )
+            g_ids, g_embs, q_pairs = [], [], []
+            for r in range(num_gpus):
+                p = torch.load(out_dir / f"s1_rank_{r}.pt", map_location="cpu", weights_only=True)
+                g_ids.extend(p["g_ids"])
+                if len(p["g_emb"]):
+                    g_embs.append(p["g_emb"])
+                for idx, emb in zip(p["q_indices"], p["q_emb"]):
+                    q_pairs.append((idx, emb))
+            g_emb = torch.cat(g_embs, dim=0)
+            q_pairs.sort(key=lambda x: x[0])
+            q_emb = torch.stack([e for _, e in q_pairs], dim=0)
+            s1_params = 2127532032
+        else:
+            s1 = Qwen3VLRetriever.from_pretrained(
+                qcfg.name, device=args.device, embed_dim=qcfg.embed_dim,
+                query_instruction=qcfg.query_instruction, gallery_instruction=qcfg.gallery_instruction,
+                use_system_prompt=qcfg.use_system_prompt, add_generation_prompt=qcfg.add_generation_prompt,
+                lora_adapter=args.lora_adapter,
+            )
+            g_ids = sorted(data.gallery.keys())
+            g_emb = s1.encode_gallery_paths([data.gallery[i] for i in g_ids], batch_size=8)
+            q_emb = s1.encode_queries(data.queries, data.gallery, batch_size=8)
+            s1_params = sum(p.numel() for p in s1.parameters())
+            del s1
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        search = VectorSearch(g_ids, g_emb.to(args.device))
+        ranked_ids, ranked_scores = search.search(q_emb.to(args.device), k=50, exclude_ids=[set(q.reference_ids) for q in data.queries])
+        s1_preds = {q.query_id: r for q, r in zip(data.queries, ranked_ids)}
+        s1_scores = {q.query_id: s for q, s in zip(data.queries, ranked_scores)}
+        if cache_path:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            torch.save({"preds": s1_preds, "scores": s1_scores, "stage1_params": s1_params}, cache_path)
+            print(f"Saved Stage 1 cache to {cache_path}")
+
+    s1_breakdown = evaluate_by_group(s1_preds, data.queries, ks=(1, 5, 10, 20, 30, 50))
+    print("Stage 1 Oracle Hit@K:", json.dumps(s1_breakdown["oracle_hit"], indent=2))
+    save_pinpoint_json(out_dir / "stage1_only.json", s1_preds)
+    if args.stage1_only:
+        s1_summary = {
+            "stage1_params": s1_params,
+            "oracle_hit": s1_breakdown["oracle_hit"],
+            "results": {"stage1_only": evaluate_predictions(s1_preds, data.queries, ks=(1, 5, 10, 20, 30, 50))},
+            "breakdown": {"stage1_only": s1_breakdown},
+        }
+        (out_dir / "stage1_summary.json").write_text(json.dumps(s1_summary, indent=2), encoding="utf-8")
+        print(json.dumps(s1_summary, indent=2))
+        return
 
     rcfg = RerankerConfig(top_c=args.top_c, batch_size=args.batch_size, lora_path=args.reranker_lora)
     if args.reranker_model:
         rcfg.name = args.reranker_model
-    num_gpus = torch.cuda.device_count() if torch.device(args.device).type == "cuda" else 0
     t0 = time.perf_counter()
     probs_map = {}
     if num_gpus > 1:
@@ -99,9 +148,9 @@ def main():
     rerank_secs = time.perf_counter() - t0
 
     summary = {"stage1_params": s1_params, "stage2_params": s2_params, "total_params": s1_params + s2_params,
-               "rerank_seconds": rerank_secs, "seconds_per_query": rerank_secs / max(1, len(data.queries)), "results": {}}
-    summary["results"]["stage1_only"] = evaluate_predictions(s1_preds, data.queries, ks=(1, 5, 10, 25, 50))
-    save_pinpoint_json(out_dir / "stage1_only.json", s1_preds)
+               "rerank_seconds": rerank_secs, "seconds_per_query": rerank_secs / max(1, len(data.queries)),
+               "oracle_hit": s1_breakdown["oracle_hit"], "results": {}, "breakdown": {"stage1_only": s1_breakdown}}
+    summary["results"]["stage1_only"] = evaluate_predictions(s1_preds, data.queries, ks=(1, 5, 10, 20, 30, 50))
 
     for alpha in (0.0, 0.3, 0.5, 0.7):
         fused_preds = {}
@@ -112,7 +161,8 @@ def main():
         tag = f"alpha_{alpha:.1f}".replace(".", "_")
         p_json = out_dir / f"reranked_{tag}.json"
         save_pinpoint_json(p_json, fused_preds)
-        summary["results"][tag] = evaluate_predictions(fused_preds, data.queries, ks=(1, 5, 10, 25, 50))
+        summary["results"][tag] = evaluate_predictions(fused_preds, data.queries, ks=(1, 5, 10, 20, 30, 50))
+        summary["breakdown"][tag] = evaluate_by_group(fused_preds, data.queries, ks=(1, 5, 10, 20, 30, 50))
         if args.run_official_eval:
             subprocess.run([sys.executable, "pinpoint-dataset/evaluate.py", "--results", str(p_json),
                             "--ground_truth", args.parquet, "--output", str(out_dir / f"{tag}_official.csv")], check=True)

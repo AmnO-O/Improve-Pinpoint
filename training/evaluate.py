@@ -42,3 +42,20 @@ def evaluate_predictions(predictions, queries, ks=(1, 5, 10, 25, 50), subset_pre
             result["subset_queries"] = len(sub_qs)
     result["queries"] = len(queries)
     return result
+
+
+def evaluate_by_group(predictions, queries, ks=(1, 5, 10, 20, 30, 50)):
+    """Break down retrieval metrics by Query.group (category) and reference image count, plus Oracle Hit@K."""
+    by_cat_qs = defaultdict(list)
+    by_refs_qs = defaultdict(list)
+    for q in queries:
+        by_cat_qs[q.group].append(q)
+        ref_key = "1_image" if len(q.reference_ids) == 1 else f"{len(q.reference_ids)}_images"
+        by_refs_qs[ref_key].append(q)
+
+    overall = evaluate_predictions(predictions, queries, ks=ks)
+    return {
+        "oracle_hit": {f"Hit@{k}": overall[f"Hit@{k}"] for k in ks if f"Hit@{k}" in overall},
+        "by_category": {cat: evaluate_predictions(predictions, qs, ks=ks) for cat, qs in sorted(by_cat_qs.items())},
+        "by_num_refs": {rk: evaluate_predictions(predictions, qs, ks=ks) for rk, qs in sorted(by_refs_qs.items())},
+    }

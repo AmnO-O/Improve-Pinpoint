@@ -42,6 +42,7 @@ class Qwen3VLReranker(nn.Module):
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         instruct: str = DEFAULT_INSTRUCT,
         max_pixels: int = 448 * 448,
+        lora_path: str | None = None,
     ):
         from transformers import AutoModelForImageTextToText, AutoProcessor
 
@@ -62,6 +63,9 @@ class Qwen3VLReranker(nn.Module):
         model = AutoModelForImageTextToText.from_pretrained(
             model_name, torch_dtype=dtype, trust_remote_code=True
         ).to(target_device)
+        if lora_path:
+            from peft import PeftModel
+            model = PeftModel.from_pretrained(model, lora_path).merge_and_unload()
         model.eval()
         return cls(model, processor, yes_ids[-1], no_ids[-1], system_prompt=system_prompt, instruct=instruct)
 
@@ -260,5 +264,5 @@ def load_stage2_reranker(
     if "lighton" in lower and "-lw-" in lower:
         return LightOnListwiseReranker.from_pretrained(model_name, device=device, lora_path=reranker_lora)
     return Qwen3VLReranker.from_pretrained(
-        model_name, device=device, system_prompt=system_prompt, instruct=instruct
+        model_name, device=device, system_prompt=system_prompt, instruct=instruct, lora_path=reranker_lora
     )
