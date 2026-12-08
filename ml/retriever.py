@@ -162,6 +162,7 @@ class Qwen3VLRetriever(nn.Module):
         gallery_instruction: str = "Represent this image for retrieval.",
         use_system_prompt: bool = False,
         add_generation_prompt: bool = False,
+        label_multi_images: bool = False,
     ):
         super().__init__()
         self.model = model
@@ -171,6 +172,7 @@ class Qwen3VLRetriever(nn.Module):
         self.gallery_instruction = gallery_instruction
         self.use_system_prompt = use_system_prompt
         self.add_generation_prompt = add_generation_prompt
+        self.label_multi_images = label_multi_images
 
     @classmethod
     def from_pretrained(
@@ -183,6 +185,7 @@ class Qwen3VLRetriever(nn.Module):
         use_system_prompt: bool = False,
         add_generation_prompt: bool = False,
         lora_adapter: str | None = None,
+        label_multi_images: bool = False,
     ):
         from transformers import AutoModel, AutoProcessor
 
@@ -199,6 +202,7 @@ class Qwen3VLRetriever(nn.Module):
             model, processor, embed_dim=embed_dim,
             query_instruction=query_instruction, gallery_instruction=gallery_instruction,
             use_system_prompt=use_system_prompt, add_generation_prompt=add_generation_prompt,
+            label_multi_images=label_multi_images,
         )
 
     @property
@@ -260,7 +264,9 @@ class Qwen3VLRetriever(nn.Module):
             for q in batch:
                 q_imgs, content = [], []
                 if mode != "text":
-                    for ref_id in q.reference_ids:
+                    for idx, ref_id in enumerate(q.reference_ids, 1):
+                        if self.label_multi_images and len(q.reference_ids) > 1:
+                            content.append({"type": "text", "text": f"<img{idx}>: "})
                         with Image.open(gallery[ref_id]) as im:
                             q_imgs.append(im.convert("RGB"))
                         content.append({"type": "image"})

@@ -22,12 +22,13 @@ def _rerank_worker(rank: int, world_size: int, rcfg: RerankerConfig, q_items: li
     torch.cuda.set_device(rank)
     reranker = load_stage2_reranker(
         rcfg.name, device=device, system_prompt=rcfg.system_prompt, instruct=rcfg.instruct,
-        reranker_lora=rcfg.lora_path,
+        reranker_lora=rcfg.lora_path, label_multi_images=rcfg.label_multi_images,
     )
     sub_qs = q_items[rank::world_size]
     probs_map = {}
     for q in sub_qs:
-        cids = cand_map[q.query_id][:rcfg.top_c]
+        cand_c = rcfg.top_c_two_image if (rcfg.top_c_two_image and len(q.reference_ids) > 1) else rcfg.top_c
+        cids = cand_map[q.query_id][:cand_c]
         ref_paths = [gallery[r] for r in q.reference_ids]
         cand_paths = [gallery[c] for c in cids]
         probs_map[q.query_id] = reranker.score_candidates(ref_paths, q.instruction, cand_paths, batch_size=rcfg.batch_size)
@@ -49,6 +50,9 @@ def main():
     parser.add_argument("--reranker-lora", default=None)
     parser.add_argument("--stage1-cache", default=None, help="Path to load/save Stage 1 candidates (.pt)")
     parser.add_argument("--stage1-only", action="store_true", help="Only build Stage 1 cache, Oracle Hit@K & breakdown")
+    parser.add_argument("--two-image-only", action="store_true", help="Filter PinPoint to 2-image queries only")
+    parser.add_argument("--label-two-images", action="store_true", help="Prepend <img1>: / <img2>: labels for 2-image queries")
+    parser.add_argument("--top-c-two-image", type=int, default=None, help="Override top-c for 2-image queries")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--run-official-eval", action="store_true")
@@ -56,7 +60,10 @@ def main():
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    data = prepare_pinpoint_subset(Path(args.parquet), Path(args.image_dir), max_queries=args.max_queries, seed=args.seed)
+    data = prepare_pinpoint_subset(
+        Path(args.parquet), Path(args.image_dir),
+        max_queries=args.max_queries, seed=args.seed, two_image_only=args.two_image_only,
+    )
     print(f"Prepared {len(data.queries)} queries, {len(data.gallery)} gallery images")
 
     # Stage 1 retrieval (load from cache if present, else encode on 1 or 2 GPUs)
@@ -73,7 +80,7 @@ def main():
             gallery_items = sorted(data.gallery.items())
             mp.spawn(
                 _stage1_worker,
-                args=(num_gpus, qcfg, gallery_items, data.queries, data.gallery, 8, str(out_dir), args.lora_adapter),
+                args=(num_gpus, qcfg, gallery_items, data.queries, data.gallery, 8, str(out_dir), args.lora_adapter, args.label_two_images),
                 nprocs=num_gpus, join=True,
             )
             g_ids, g_embs, q_pairs = [], [], []
@@ -93,7 +100,7 @@ def main():
                 qcfg.name, device=args.device, embed_dim=qcfg.embed_dim,
                 query_instruction=qcfg.query_instruction, gallery_instruction=qcfg.gallery_instruction,
                 use_system_prompt=qcfg.use_system_prompt, add_generation_prompt=qcfg.add_generation_prompt,
-                lora_adapter=args.lora_adapter,
+                lora_adapter=args.lora_adapter, label_multi_images=args.label_two_images,
             )
             g_ids = sorted(data.gallery.keys())
             g_emb = s1.encode_gallery_paths([data.gallery[i] for i in g_ids], batch_size=8)
@@ -126,7 +133,11 @@ def main():
         print(json.dumps(s1_summary, indent=2))
         return
 
-    rcfg = RerankerConfig(top_c=args.top_c, batch_size=args.batch_size, lora_path=args.reranker_lora)
+    rcfg = RerankerConfig(
+        top_c=args.top_c, top_c_two_image=args.top_c_two_image,
+        batch_size=args.batch_size, lora_path=args.reranker_lora,
+        label_multi_images=args.label_two_images,
+    )
     if args.reranker_model:
         rcfg.name = args.reranker_model
     t0 = time.perf_counter()
@@ -140,12 +151,17 @@ def main():
             probs_map.update(payload["probs"])
         s2_params = payload["params"]
     else:
-        reranker = load_stage2_reranker(rcfg.name, device=args.device, system_prompt=rcfg.system_prompt, instruct=rcfg.instruct, reranker_lora=rcfg.lora_path)
+        reranker = load_stage2_reranker(
+            rcfg.name, device=args.device, system_prompt=rcfg.system_prompt, instruct=rcfg.instruct,
+            reranker_lora=rcfg.lora_path, label_multi_images=rcfg.label_multi_images,
+        )
         s2_params = sum(p.numel() for p in reranker.parameters())
         for q in data.queries:
-            cids = s1_preds[q.query_id][:rcfg.top_c]
+            cand_c = rcfg.top_c_two_image if (rcfg.top_c_two_image and len(q.reference_ids) > 1) else rcfg.top_c
+            cids = s1_preds[q.query_id][:cand_c]
             probs_map[q.query_id] = reranker.score_candidates([data.gallery[r] for r in q.reference_ids], q.instruction, [data.gallery[c] for c in cids], batch_size=rcfg.batch_size)
     rerank_secs = time.perf_counter() - t0
+    torch.save(probs_map, out_dir / "stage2_probs.pt")
 
     summary = {"stage1_params": s1_params, "stage2_params": s2_params, "total_params": s1_params + s2_params,
                "rerank_seconds": rerank_secs, "seconds_per_query": rerank_secs / max(1, len(data.queries)),
@@ -155,9 +171,10 @@ def main():
     for alpha in (0.0, 0.3, 0.5, 0.7):
         fused_preds = {}
         for q in data.queries:
-            cids = s1_preds[q.query_id][:rcfg.top_c]
-            tail = s1_preds[q.query_id][rcfg.top_c:]
-            fused_preds[q.query_id] = fuse_and_rerank(cids, s1_scores[q.query_id][:rcfg.top_c], probs_map[q.query_id], alpha=alpha, tail_ids=tail)
+            c_len = len(probs_map[q.query_id])
+            cids = s1_preds[q.query_id][:c_len]
+            tail = s1_preds[q.query_id][c_len:]
+            fused_preds[q.query_id] = fuse_and_rerank(cids, s1_scores[q.query_id][:c_len], probs_map[q.query_id], alpha=alpha, tail_ids=tail)
         tag = f"alpha_{alpha:.1f}".replace(".", "_")
         p_json = out_dir / f"reranked_{tag}.json"
         save_pinpoint_json(p_json, fused_preds)

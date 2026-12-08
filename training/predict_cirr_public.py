@@ -32,14 +32,15 @@ def write_submission_zip(predictions: dict[str, list[str]], queries, csv_path: P
 
 
 def _stage1_worker(rank: int, world_size: int, qcfg: Qwen3ModelConfig, gallery_items: list,
-                   queries: list, gallery_map: dict, batch_size: int, out_dir: str, lora_adapter: str | None):
+                   queries: list, gallery_map: dict, batch_size: int, out_dir: str, lora_adapter: str | None,
+                   label_multi_images: bool = False):
     device = f"cuda:{rank}"
     torch.cuda.set_device(rank)
     retriever = Qwen3VLRetriever.from_pretrained(
         qcfg.name, device=device, embed_dim=qcfg.embed_dim,
         query_instruction=qcfg.query_instruction, gallery_instruction=qcfg.gallery_instruction,
         use_system_prompt=qcfg.use_system_prompt, add_generation_prompt=qcfg.add_generation_prompt,
-        lora_adapter=lora_adapter,
+        lora_adapter=lora_adapter, label_multi_images=label_multi_images,
     )
     sub_g = gallery_items[rank::world_size]
     g_ids = [k for k, _ in sub_g]

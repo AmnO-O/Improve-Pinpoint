@@ -28,10 +28,12 @@ class RerankerConfig:
     )
     instruct: str = "Given reference image(s) and a modification instruction, judge if the candidate image is the target."
     top_c: int = 20
+    top_c_two_image: int | None = None
     batch_size: int = 2
     fusion_alpha: float = 0.5
     dtype: str = "float16"
     lora_path: str | None = None
+    label_multi_images: bool = False
 
 
 @dataclass

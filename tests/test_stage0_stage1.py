@@ -473,3 +473,51 @@ def test_p1_lce_grad_cache_matches_direct_backward():
     assert abs(loss_cache - float(loss_direct.detach())) < 1e-6
     assert torch.allclose(w_direct.weight.grad, w_cache.weight.grad, atol=1e-6)
     assert torch.allclose(w_direct.bias.grad, w_cache.bias.grad, atol=1e-6)
+
+
+def test_two_image_prompt_labeling(tmp_path):
+    import torch
+    from PIL import Image
+    from ml.reranker import Qwen3VLReranker
+    from ml.retriever import Qwen3VLRetriever
+    from training.datasets import Query
+
+    class _MockProc:
+        def __init__(self):
+            self.seen_convs = []
+
+        def apply_chat_template(self, conv, tokenize=False, add_generation_prompt=True):
+            self.seen_convs.append(conv)
+            return "txt"
+
+        def __call__(self, text, images=None, padding=True, return_tensors="pt"):
+            return {"input_ids": torch.tensor([[1, 2]]), "attention_mask": torch.tensor([[1, 1]])}
+
+    class _MockEmb(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.p = torch.nn.Parameter(torch.zeros(1))
+
+        def forward(self, input_ids, attention_mask, return_dict=True):
+            return type("Out", (), {"last_hidden_state": torch.ones(len(input_ids), 2, 8)})()
+
+    img1, img2 = tmp_path / "a.png", tmp_path / "b.png"
+    Image.new("RGB", (8, 8), (1, 2, 3)).save(img1)
+    Image.new("RGB", (8, 8), (4, 5, 6)).save(img2)
+    gallery = {"a": img1, "b": img2}
+
+    proc = _MockProc()
+    ret = Qwen3VLRetriever(_MockEmb(), proc, embed_dim=8, label_multi_images=True)
+    ret.encode_queries([
+        Query("q1", ("a",), "edit single"),
+        Query("q2", ("a", "b"), "pair <img1> with <img2>"),
+    ], gallery, batch_size=2)
+    c1, c2 = proc.seen_convs[0][0]["content"], proc.seen_convs[1][0]["content"]
+    assert [x.get("text") for x in c1 if "text" in x] == ["Find the target image matching this modification: edit single"]
+    assert [x.get("text") for x in c2 if "text" in x] == ["<img1>: ", "<img2>: ", "Find the target image matching this modification: pair <img1> with <img2>"]
+
+    rer = Qwen3VLReranker(_MockEmb(), proc, yes_token_id=1, no_token_id=2, label_multi_images=True)
+    r1 = rer.build_pair_conversation("edit single", 1)[1]["content"]
+    r2 = rer.build_pair_conversation("pair <img1> with <img2>", 2)[1]["content"]
+    assert [x.get("text") for x in r1 if "text" in x][:2] == [f"<Instruct>: {rer.instruct}\n<Query>: ", "edit single\n<Document>: "]
+    assert [x.get("text") for x in r2 if "text" in x] == [f"<Instruct>: {rer.instruct}\n<Query>: ", "<img1>: ", "<img2>: ", "pair <img1> with <img2>\n<Document>: "]

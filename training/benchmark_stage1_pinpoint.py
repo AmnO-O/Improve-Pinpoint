@@ -53,10 +53,14 @@ def prepare_pinpoint_subset(
     max_queries: int = 1000,
     workers: int = 16,
     seed: int = 42,
+    two_image_only: bool = False,
 ):
     """Stratified-sample up to max_queries PinPoint queries (seeded, reproducible) and download images."""
     image_dir.mkdir(parents=True, exist_ok=True)
     df_full = pd.read_parquet(parquet_path)
+    if two_image_only:
+        s2 = df_full["query_image_signature2"].astype(str)
+        df_full = df_full[~s2.isin(["", "nan", "None"])].reset_index(drop=True)
     if max_queries < len(df_full) and "query_category" in df_full.columns:
         sampled = []
         for _, grp in df_full.groupby("query_category", sort=True):
@@ -109,7 +113,7 @@ def prepare_pinpoint_subset(
                 instruction=str(row["instruction"]),
                 positive_ids=positives,
                 negative_ids=negatives,
-                group=str(row.get("category", "default")),
+                group=str(row.get("query_category") or row.get("category") or "default"),
             )
         )
 
