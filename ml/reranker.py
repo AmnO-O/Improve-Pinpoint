@@ -158,6 +158,7 @@ class LightOnListwiseReranker(nn.Module):
         window_size: int = 4,
         stride: int = 2,
         max_pixels: int = 448 * 448,
+        lora_path: str | None = None,
     ):
         from transformers import AutoModelForImageTextToText, AutoProcessor
 
@@ -170,6 +171,9 @@ class LightOnListwiseReranker(nn.Module):
         model = AutoModelForImageTextToText.from_pretrained(
             model_name, torch_dtype=dtype, trust_remote_code=True
         ).to(target_device)
+        if lora_path:
+            from peft import PeftModel
+            model = PeftModel.from_pretrained(model, lora_path).merge_and_unload()
         model.eval()
         return cls(model, processor, window_size=window_size, stride=stride)
 
@@ -249,11 +253,12 @@ def load_stage2_reranker(
     device: str = "cuda",
     system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     instruct: str = DEFAULT_INSTRUCT,
+    reranker_lora: str | None = None,
 ):
     """Dispatch pointwise (Qwen3/InternVL3) vs listwise (LightOn-rerank-LW) Stage 2 reranker."""
     lower = model_name.lower()
     if "lighton" in lower and "-lw-" in lower:
-        return LightOnListwiseReranker.from_pretrained(model_name, device=device)
+        return LightOnListwiseReranker.from_pretrained(model_name, device=device, lora_path=reranker_lora)
     return Qwen3VLReranker.from_pretrained(
         model_name, device=device, system_prompt=system_prompt, instruct=instruct
     )

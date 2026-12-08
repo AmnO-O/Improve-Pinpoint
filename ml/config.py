@@ -31,6 +31,7 @@ class RerankerConfig:
     batch_size: int = 2
     fusion_alpha: float = 0.5
     dtype: str = "float16"
+    lora_path: str | None = None
 
 
 @dataclass

@@ -20,7 +20,8 @@ def _rerank_worker(rank: int, world_size: int, rcfg: RerankerConfig, q_items: li
     device = f"cuda:{rank}"
     torch.cuda.set_device(rank)
     reranker = load_stage2_reranker(
-        rcfg.name, device=device, system_prompt=rcfg.system_prompt, instruct=rcfg.instruct
+        rcfg.name, device=device, system_prompt=rcfg.system_prompt, instruct=rcfg.instruct,
+        reranker_lora=rcfg.lora_path,
     )
     sub_qs = q_items[rank::world_size]
     probs_map = {}
@@ -44,6 +45,7 @@ def main():
     parser.add_argument("--top-c", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--lora-adapter", default=None)
+    parser.add_argument("--reranker-lora", default=None)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--run-official-eval", action="store_true")
@@ -74,7 +76,7 @@ def main():
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    rcfg = RerankerConfig(top_c=args.top_c, batch_size=args.batch_size)
+    rcfg = RerankerConfig(top_c=args.top_c, batch_size=args.batch_size, lora_path=args.reranker_lora)
     if args.reranker_model:
         rcfg.name = args.reranker_model
     num_gpus = torch.cuda.device_count() if torch.device(args.device).type == "cuda" else 0
@@ -89,7 +91,7 @@ def main():
             probs_map.update(payload["probs"])
         s2_params = payload["params"]
     else:
-        reranker = load_stage2_reranker(rcfg.name, device=args.device, system_prompt=rcfg.system_prompt, instruct=rcfg.instruct)
+        reranker = load_stage2_reranker(rcfg.name, device=args.device, system_prompt=rcfg.system_prompt, instruct=rcfg.instruct, reranker_lora=rcfg.lora_path)
         s2_params = sum(p.numel() for p in reranker.parameters())
         for q in data.queries:
             cids = s1_preds[q.query_id][:rcfg.top_c]

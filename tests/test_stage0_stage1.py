@@ -377,3 +377,46 @@ def test_lighton_listwise_reranker_and_sliding_window(tmp_path):
     with patch.object(LightOnListwiseReranker, "from_pretrained", return_value="ok") as m:
         assert load_stage2_reranker("lightonai/LightOn-rerank-LW-0.8B", device="cpu") == "ok"
         m.assert_called_once()
+
+
+def test_lighton_listwise_sft_sample_and_label_masking(tmp_path):
+    import random
+    import torch
+    from PIL import Image
+    from training.datasets import Query
+    from training.train_stage2_lighton import build_cirr_listwise_sample, build_listwise_sft_example
+
+    q = Query(
+        query_id="q1",
+        reference_ids=("ref0",),
+        instruction="make it blue",
+        positive_ids=("pos1",),
+        subset_ids=("ref0", "pos1", "neg1", "neg2", "neg3"),
+    )
+    refs, instr, cands, pos_idx, target_text = build_cirr_listwise_sample(
+        q, ["ref0", "pos1", "neg1", "neg2", "neg3", "extra"], window_size=4, rng=random.Random(42)
+    )
+    assert refs == ["ref0"] and instr == "make it blue"
+    assert len(cands) == 4 and "pos1" in cands and "ref0" not in cands
+    assert target_text.startswith(f"[{pos_idx + 1}] > ")
+
+    class _FakeTok:
+        eos_token = "</s>"
+
+        def __call__(self, text, add_special_tokens=False, return_tensors="pt"):
+            return {"input_ids": torch.tensor([[101, 102, 103]])}
+
+    class _FakeProc:
+        tokenizer = _FakeTok()
+
+        def apply_chat_template(self, conv, tokenize=False, add_generation_prompt=True):
+            return "prompt"
+
+        def __call__(self, text, images, padding=True, return_tensors="pt"):
+            return {"input_ids": torch.tensor([[1, 2, 3, 4]]), "attention_mask": torch.tensor([[1, 1, 1, 1]])}
+
+    img = Image.new("RGB", (8, 8), (0, 0, 0))
+    batch = build_listwise_sft_example(_FakeProc(), [img], instr, [img] * 4, target_text)
+    assert batch["input_ids"].tolist() == [[1, 2, 3, 4, 101, 102, 103]]
+    assert batch["labels"].tolist() == [[-100, -100, -100, -100, 101, 102, 103]]
+    assert batch["attention_mask"].tolist() == [[1, 1, 1, 1, 1, 1, 1]]
