@@ -8,7 +8,7 @@ import torch
 
 from ml.config import Qwen3ModelConfig, RerankerConfig
 from ml.pipeline import fuse_and_rerank
-from ml.reranker import Qwen3VLReranker
+from ml.reranker import load_stage2_reranker
 from ml.retriever import Qwen3VLRetriever, VectorSearch
 from training.datasets.cirr_public import load_cirr_public
 
@@ -58,8 +58,9 @@ def _rerank_worker(rank: int, world_size: int, rcfg: RerankerConfig, queries: li
                    gallery: dict, cand_map: dict, out_dir: str):
     device = f"cuda:{rank}"
     torch.cuda.set_device(rank)
-    reranker = Qwen3VLReranker.from_pretrained(
-        rcfg.name, device=device, system_prompt=rcfg.system_prompt, instruct=rcfg.instruct
+    reranker = load_stage2_reranker(
+        rcfg.name, device=device, system_prompt=rcfg.system_prompt, instruct=rcfg.instruct,
+        reranker_lora=rcfg.lora_path,
     )
     probs = {}
     for q in queries[rank::world_size]:
@@ -78,6 +79,8 @@ def main():
     parser.add_argument("--lora-adapter", default=None)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--rerank", action="store_true")
+    parser.add_argument("--reranker-model", default=None)
+    parser.add_argument("--reranker-lora", default=None)
     parser.add_argument("--top-c", type=int, default=20)
     parser.add_argument("--rerank-batch-size", type=int, default=2)
     parser.add_argument("--alpha", type=float, default=0.3)
@@ -132,7 +135,12 @@ def main():
     scores_map = {q.query_id: s for q, s in zip(data.queries, ranked_scores)}
 
     if args.rerank:
-        rcfg = RerankerConfig(top_c=args.top_c, batch_size=args.rerank_batch_size, fusion_alpha=args.alpha)
+        rcfg = RerankerConfig(
+            top_c=args.top_c, batch_size=args.rerank_batch_size,
+            fusion_alpha=args.alpha, lora_path=args.reranker_lora,
+        )
+        if args.reranker_model:
+            rcfg.name = args.reranker_model
         probs_map = {}
         if num_gpus > 1:
             import torch.multiprocessing as mp
@@ -141,7 +149,7 @@ def main():
             for r in range(num_gpus):
                 probs_map.update(torch.load(out_dir / f"s2_rank_{r}.pt", map_location="cpu", weights_only=True)["probs"])
         else:
-            reranker = Qwen3VLReranker.from_pretrained(rcfg.name, device=args.device, system_prompt=rcfg.system_prompt, instruct=rcfg.instruct)
+            reranker = load_stage2_reranker(rcfg.name, device=args.device, system_prompt=rcfg.system_prompt, instruct=rcfg.instruct, reranker_lora=rcfg.lora_path)
             for q in data.queries:
                 cids = predictions[q.query_id][:rcfg.top_c]
                 probs_map[q.query_id] = reranker.score_candidates(
