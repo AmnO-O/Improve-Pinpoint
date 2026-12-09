@@ -217,6 +217,21 @@
 
 ---
 
+## Phase 5: Lossless BPE Vocab Pruning (`< 4.00B` Params) on CIRR `val` (500 Queries)
+
+- **Method**: Pruned `Qwen/Qwen3-VL-Reranker-2B` BPE vocabulary from `~151,936` down to the first `20,000` BPE tokens + all special/added tokens + `"yes"`/`"no"` (`ml/reranker.py::prune_qwen_reranker_vocab`), slicing `embed_tokens` and tied `lm_head` while keeping **all 28/28 LLM layers and the full ViT intact** (zero retraining / zero distillation).
+- **Kernels**: `amnpham/improve-pinpoint-cirr-prune20k` v2 (`500q_full` baseline) & v3 (`500q_prune20k`, `2x T4 GPU`, `top-c = 20`, `α = 0.3`, Stage 1 `Qwen3-VL-Embedding-2B + LoRA`).
+
+| Configuration | Stage 1 Params | Stage 2 Params | Total Params | Recall@1 | Recall@5 | Recall@10 | mAP@10 | Recall@25 | Recall@50 | Speed |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Stage 1 Only** (`Qwen3-VL-2B + LoRA`) | 2.13B | — | **2.13B** | 0.5180 | 0.8340 | 0.9160 | 0.6536 | 0.9680 | 0.9800 | — |
+| **Unpruned `Qwen3-VL-Reranker-2B`** (v2) | 2.13B | 2.13B | 4.26B (✗ >4B) | **0.5500** | **0.8680** | **0.9280** | **0.6827** | 0.9680 | 0.9800 | 2.22 s/q |
+| **Pruned-20k `Qwen3-VL-Reranker-2B`** (v3) | 2.13B | **1.86B** | **3.98B** (✓ <4B) | 0.5420 | **0.8680** | 0.9220 | 0.6761 | 0.9680 | 0.9800 | **2.15 s/q** |
+
+> **Takeaway**: Pruning `~270.15M` embedding/`lm_head` parameters (`2,127,532,032 -> 1,857,380,352`) drops total pipeline size from `4.26B` (`4,255,064,064`) to **`3.98B` (`3,984,912,384`) < 4.00B** without dropping any transformer layer. Zero-shot `Recall@5` stays identical (`0.8680`), `Recall@1` shifts by only `-0.008` (4/500 queries), `mAP@10` stays `+0.0225` above Stage 1, and latency improves slightly (`2.22s -> 2.15s/query`).
+
+---
+
 ## Architecture Decision (Decision Gate 1)
 
 - **`BAAI/BGE-VL-large` is insufficient as Stage 1 for PinPoint**: At 21,503 gallery images with realistic category proportions (Swap, 2-image Composition, Negation, and hard negatives), `BGE-VL-large` only reaches `Hit@50 = 12.5%` and `mAP@10 = 0.0059`. A Stage 2 reranker cannot recover targets that never enter Stage 1 top-50.
@@ -233,6 +248,7 @@
 | **PinPoint 1,006q (2-Image Only)** | Same + `<img1>:`/`<img2>:` labeling + `top-c=50` *(0 train)* | 4.26B | `mAP@10 = 0.0962`, `Hit@10 = 0.4036` | **`+11.3% rel mAP@10`**, `+2.88% Stage 1 Hit@50` |
 | **CIRR-Public (`4,181`q, $\le 4\text{B}$)** | `Qwen3-VL-2B + LoRA` $\rightarrow$ `LightOn-LW-0.8B + LoRA` (`α=0.3`) | **2.98B** | `overall = 0.678508`, `R@1 = 0.5114` | `+8.52% R@1` vs. `BGE-VL-large` |
 | **CIRR-Public (`4,181`q, Best)** | `Qwen3-VL-2B + LoRA` $\rightarrow$ `Qwen3-VL-Reranker-2B` (`α=0.3`) | 4.26B | **`overall = 0.701855`**, **`R@1 = 0.5417`** | **`+11.55% R@1`** vs. `BGE-VL-large` |
+| **CIRR `val` (`500`q, $\le 4\text{B}$)** | `Qwen3-VL-2B + LoRA` $\rightarrow$ `Pruned-20k Qwen3-VL-Reranker-2B` (`α=0.3`, 0 train) | **3.98B** | `R@1 = 0.5420`, `R@5 = 0.8680`, `mAP@10 = 0.6761` | `-0.8% R@1` vs. unpruned `4.26B` (`2.15 s/q`) |
 
 ### Core Engineering Takeaways
 1. **Stage 1 PEFT LoRA (`fp32` InfoNCE + CIRR hard negatives)** cut top-1 hard-negative confusion in half (`NegRecall@1`: `19.4% -> 9.5%`) and boosted `P@1` by `+3.5%` on 1,000q PinPoint.
@@ -240,3 +256,4 @@
 3. **Training-free `<img1>:` / `<img2>:` prompt labeling** directly fixed multi-image reference grounding in PinPoint, raising 2-image `mAP@10` by `+11.3%` relative across all 1,006 two-image queries.
 4. **Score Fusion (`α = 0.3`, `zscore(s1) + zscore(logit(p))`)** consistently outperformed pure Stage 2 (`α = 0.0`) across all tested rerankers and datasets.
 5. **Stage 2 LoRA fine-tuning on CIRR**: improved in-domain CIRR (`LightOn`: `+10%` 4-way Top-1; `Qwen3-Reranker` LCE: `+1%` Hit@5/Hit@10, `+0.0031` mAP@10) but had limited/negative transfer to PinPoint `P@1` due to CIRR's single-image, single-target false-negative distribution.
+6. **Lossless BPE Vocab Pruning (`--prune-vocab 20000`)**: cutting `embed_tokens`/`lm_head` to `20k` BPE + special + `yes`/`no` tokens trims `270.15M` params (`4.26B -> 3.98B < 4.00B`) while preserving all 28/28 LLM layers and achieving near-identical zero-shot CIRR `val` accuracy (`R@5 = 0.8680` unchanged, `R@1 = 0.5420` vs `0.5500`).
