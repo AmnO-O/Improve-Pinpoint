@@ -92,6 +92,7 @@ def main():
     parser.add_argument("--top-c", type=int, default=20)
     parser.add_argument("--rerank-batch-size", type=int, default=2)
     parser.add_argument("--alpha", type=float, default=0.3)
+    parser.add_argument("--fusion-weights", default=None, help="Optional 5 comma-separated weights: w_z1,w_z2,w_rrf_s1,w_raw_s1,w_raw_s2_logit")
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
 
@@ -189,6 +190,7 @@ def main():
                     [data.gallery[r] for r in q.reference_ids], q.instruction, [data.gallery[c] for c in cids], batch_size=rcfg.batch_size
                 )
         rerank_secs = time.perf_counter() - t0
+        fusion_weights = [float(x) for x in args.fusion_weights.split(",")] if args.fusion_weights else None
         predictions = {
             q.query_id: fuse_and_rerank(
                 predictions[q.query_id][:rcfg.top_c],
@@ -196,6 +198,7 @@ def main():
                 probs_map[q.query_id],
                 alpha=args.alpha,
                 tail_ids=predictions[q.query_id][rcfg.top_c:],
+                fusion_weights=fusion_weights,
             )
             for q in data.queries
         }

@@ -230,6 +230,23 @@
 
 > **Takeaway**: Pruning `~270.15M` embedding/`lm_head` parameters (`2,127,532,032 -> 1,857,380,352`) drops total pipeline size from `4.26B` (`4,255,064,064`) to **`3.98B` (`3,984,912,384`) < 4.00B** without dropping any transformer layer. Zero-shot `Recall@5` stays identical (`0.8680`), `Recall@1` shifts by only `-0.008` (4/500 queries), `mAP@10` stays `+0.0225` above Stage 1, and latency improves slightly (`2.22s -> 2.15s/query`).
 
+### Phase 5b: 5-Feature Learned Score Fusion (5-Fold Out-of-Fold CV on `Pruned-20k`, 500 CIRR `val` Queries)
+
+- **Features per candidate**: `[z1, z2, 1/(rank_s1 + 1), raw_s1, raw_s2_logit]`.
+- **Full-data Logistic Regression weights**: `[0.7292, 0.8954, 0.9256, 0.4566, 0.4148]`.
+
+| Fusion Method | Recall@1 | Recall@5 | Recall@10 | mAP@10 |
+| :--- | :---: | :---: | :---: | :---: |
+| `s1_only` | 0.5180 | 0.8340 | 0.9160 | 0.6536 |
+| `s2_only` | 0.5260 | 0.8300 | 0.9080 | 0.6531 |
+| `alpha = 0.3` *(fixed baseline)* | 0.5420 | 0.8680 | 0.9220 | 0.6761 |
+| `alpha_cv` *(tuned single `α ≈ 0.5`)* | 0.5480 | 0.8640 | **0.9340** | 0.6826 |
+| `ridge_cv` *(Linear Regression MSE)* | 0.5180 | 0.8660 | 0.9240 | 0.6621 |
+| `listwise_cv` *(Softmax CE)* | 0.5520 | **0.8700** | 0.9300 | 0.6844 |
+| **`logreg_cv` *(Logistic Regression 5-feat)*** | **0.5560** | 0.8680 | 0.9320 | **0.6862** |
+
+> **Takeaway**: MSE Linear Regression (`ridge_cv`) degrades ranking (`0.5180`), whereas 5-feature `LogisticRegression` (`logreg_cv`) lifts `Pruned-20k (3.98B)` by **`+1.4%` R@1** and **`+0.0101` mAP@10** over `alpha = 0.3` — surpassing even the unpruned `4.26B` baseline (`R@1 = 0.5500`, `mAP@10 = 0.6827`).
+
 ---
 
 ## Architecture Decision (Decision Gate 1)
@@ -248,7 +265,7 @@
 | **PinPoint 1,006q (2-Image Only)** | Same + `<img1>:`/`<img2>:` labeling + `top-c=50` *(0 train)* | 4.26B | `mAP@10 = 0.0962`, `Hit@10 = 0.4036` | **`+11.3% rel mAP@10`**, `+2.88% Stage 1 Hit@50` |
 | **CIRR-Public (`4,181`q, $\le 4\text{B}$)** | `Qwen3-VL-2B + LoRA` $\rightarrow$ `LightOn-LW-0.8B + LoRA` (`α=0.3`) | **2.98B** | `overall = 0.678508`, `R@1 = 0.5114` | `+8.52% R@1` vs. `BGE-VL-large` |
 | **CIRR-Public (`4,181`q, Best)** | `Qwen3-VL-2B + LoRA` $\rightarrow$ `Qwen3-VL-Reranker-2B` (`α=0.3`) | 4.26B | **`overall = 0.701855`**, **`R@1 = 0.5417`** | **`+11.55% R@1`** vs. `BGE-VL-large` |
-| **CIRR `val` (`500`q, $\le 4\text{B}$)** | `Qwen3-VL-2B + LoRA` $\rightarrow$ `Pruned-20k Qwen3-VL-Reranker-2B` (`α=0.3`, 0 train) | **3.98B** | `R@1 = 0.5420`, `R@5 = 0.8680`, `mAP@10 = 0.6761` | `-0.8% R@1` vs. unpruned `4.26B` (`2.15 s/q`) |
+| **CIRR `val` (`500`q, $\le 4\text{B}$)** | `Qwen3-VL-2B + LoRA` $\rightarrow$ `Pruned-20k Qwen3-VL-Reranker-2B` (`logreg_cv` 5-feat) | **3.98B** | **`R@1 = 0.5560`**, `R@5 = 0.8680`, **`mAP@10 = 0.6862`** | **`+1.4%` R@1** vs. `α=0.3` (beats `4.26B` unpruned) |
 
 ### Core Engineering Takeaways
 1. **Stage 1 PEFT LoRA (`fp32` InfoNCE + CIRR hard negatives)** cut top-1 hard-negative confusion in half (`NegRecall@1`: `19.4% -> 9.5%`) and boosted `P@1` by `+3.5%` on 1,000q PinPoint.
@@ -257,3 +274,4 @@
 4. **Score Fusion (`α = 0.3`, `zscore(s1) + zscore(logit(p))`)** consistently outperformed pure Stage 2 (`α = 0.0`) across all tested rerankers and datasets.
 5. **Stage 2 LoRA fine-tuning on CIRR**: improved in-domain CIRR (`LightOn`: `+10%` 4-way Top-1; `Qwen3-Reranker` LCE: `+1%` Hit@5/Hit@10, `+0.0031` mAP@10) but had limited/negative transfer to PinPoint `P@1` due to CIRR's single-image, single-target false-negative distribution.
 6. **Lossless BPE Vocab Pruning (`--prune-vocab 20000`)**: cutting `embed_tokens`/`lm_head` to `20k` BPE + special + `yes`/`no` tokens trims `270.15M` params (`4.26B -> 3.98B < 4.00B`) while preserving all 28/28 LLM layers and achieving near-identical zero-shot CIRR `val` accuracy (`R@5 = 0.8680` unchanged, `R@1 = 0.5420` vs `0.5500`).
+7. **5-Feature Logistic Regression Fusion (`logreg_cv`)**: adding Stage-1 reciprocal rank `1/(rank_s1 + 1)` and raw `s1`/`s2_logit` confidence signals to `z1`/`z2` outperforms fixed `α = 0.3` by `+1.4%` R@1 (`0.5420 -> 0.5560`) and `+0.0101` mAP@10 (`0.6761 -> 0.6862`) on 5-fold CV.

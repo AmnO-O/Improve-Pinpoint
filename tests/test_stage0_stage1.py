@@ -287,6 +287,9 @@ def test_qwen3_reranker_and_score_fusion(tmp_path):
     # alpha=1.0 preserves Stage 1 order
     s1_only = fuse_and_rerank(["g1", "g2"], [0.9, 0.8], [probs[1], probs[0]], alpha=1.0, tail_ids=["g3"])
     assert s1_only == ["g1", "g2", "g3"]
+    # 5-feature weights favoring Stage 1 + RRF override weak Stage 2 preference
+    fw = fuse_and_rerank(["g1", "g2"], [0.9, 0.8], [probs[1], probs[0]], tail_ids=["g3"], fusion_weights=[1.0, 0.0, 2.0, 1.0, 0.0])
+    assert fw == ["g1", "g2", "g3"]
 
 
 def test_cirr_public_loader_and_submission_zip(tmp_path):
