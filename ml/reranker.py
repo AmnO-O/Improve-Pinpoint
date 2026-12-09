@@ -1,4 +1,5 @@
 """Stage 2: Multimodal rerankers (pointwise Qwen3/InternVL3 and listwise LightOn-rerank-LW)."""
+import json
 import re
 from PIL import Image
 import torch
@@ -46,6 +47,7 @@ class Qwen3VLReranker(nn.Module):
         max_pixels: int = 448 * 448,
         lora_path: str | None = None,
         label_multi_images: bool = False,
+        prune_vocab: int | None = None,
     ):
         from transformers import AutoModelForImageTextToText, AutoProcessor
 
@@ -58,17 +60,20 @@ class Qwen3VLReranker(nn.Module):
         tokenizer = getattr(processor, "tokenizer", processor)
         tokenizer.padding_side = "left"
 
-        yes_ids = tokenizer.encode("yes", add_special_tokens=False)
-        no_ids = tokenizer.encode("no", add_special_tokens=False)
-        if not yes_ids or not no_ids:
-            raise ValueError("Could not resolve 'yes'/'no' token IDs from tokenizer")
-
         model = AutoModelForImageTextToText.from_pretrained(
             model_name, torch_dtype=dtype, trust_remote_code=True
         ).to(target_device)
         if lora_path:
             from peft import PeftModel
             model = PeftModel.from_pretrained(model, lora_path).merge_and_unload()
+        if prune_vocab:
+            prune_qwen_reranker_vocab(model, processor, keep_bpe_tokens=prune_vocab)
+
+        yes_ids = tokenizer.encode("yes", add_special_tokens=False)
+        no_ids = tokenizer.encode("no", add_special_tokens=False)
+        if not yes_ids or not no_ids:
+            raise ValueError("Could not resolve 'yes'/'no' token IDs from tokenizer")
+
         model.eval()
         return cls(model, processor, yes_ids[-1], no_ids[-1], system_prompt=system_prompt, instruct=instruct, label_multi_images=label_multi_images)
 
@@ -258,6 +263,102 @@ class LightOnListwiseReranker(nn.Module):
         return scores
 
 
+def prune_qwen_reranker_vocab(model, processor, keep_bpe_tokens: int = 20000):
+    """Prune BPE vocab to first keep_bpe_tokens + special/added tokens + 'yes'/'no', remapping embeddings & config IDs."""
+    from tokenizers import Tokenizer
+
+    tokenizer = getattr(processor, "tokenizer", processor)
+    backend = getattr(tokenizer, "_tokenizer", getattr(tokenizer, "backend_tokenizer", None))
+    if backend is None:
+        raise ValueError("Tokenizer does not expose a fast tokenizers backend for vocab pruning")
+
+    tok_json = json.loads(backend.to_str())
+    old_vocab: dict[str, int] = tok_json["model"]["vocab"]
+    added_tokens: list[dict] = tok_json.get("added_tokens", [])
+    added_ids = {int(entry["id"]) for entry in added_tokens}
+
+    must_keep_ids = set(added_ids)
+    for word in ("yes", "no"):
+        must_keep_ids.update(tokenizer.encode(word, add_special_tokens=False))
+
+    kept_ids = sorted(
+        {oid for oid in old_vocab.values() if oid < keep_bpe_tokens} | must_keep_ids
+    )
+    old_to_new = {oid: nid for nid, oid in enumerate(kept_ids)}
+    kept_tokens = {tok for tok, oid in old_vocab.items() if oid in old_to_new}
+    for entry in added_tokens:
+        kept_tokens.add(entry["content"])
+
+    tok_json["model"]["vocab"] = {tok: old_to_new[oid] for tok, oid in old_vocab.items() if oid in old_to_new}
+    if tok_json["model"].get("merges"):
+        new_merges = []
+        for m in tok_json["model"]["merges"]:
+            a, b = m if isinstance(m, (list, tuple)) else m.split(" ", 1)
+            if a in kept_tokens and b in kept_tokens and (a + b) in kept_tokens:
+                new_merges.append(m)
+        tok_json["model"]["merges"] = new_merges
+    for entry in added_tokens:
+        entry["id"] = old_to_new[int(entry["id"])]
+
+    new_backend = Tokenizer.from_str(json.dumps(tok_json))
+    if hasattr(tokenizer, "_tokenizer"):
+        tokenizer._tokenizer = new_backend
+
+    # Slice input embeddings & output lm_head (keeping tie_word_embeddings if tied)
+    old_embed = model.get_input_embeddings()
+    keep_idx = torch.tensor(kept_ids, dtype=torch.long, device=old_embed.weight.device)
+    new_vocab_size = len(kept_ids)
+    tied = bool(getattr(model.config, "tie_word_embeddings", False))
+    new_embed = nn.Embedding(
+        new_vocab_size, old_embed.embedding_dim, dtype=old_embed.weight.dtype, device=old_embed.weight.device
+    )
+    with torch.no_grad():
+        new_embed.weight.copy_(old_embed.weight[keep_idx])
+    model.set_input_embeddings(new_embed)
+
+    old_head = model.get_output_embeddings()
+    if old_head is not None:
+        if tied:
+            new_head = nn.Linear(
+                old_head.in_features, new_vocab_size, bias=(old_head.bias is not None),
+                dtype=old_head.weight.dtype, device=old_head.weight.device,
+            )
+            new_head.weight = new_embed.weight
+            if old_head.bias is not None:
+                with torch.no_grad():
+                    new_head.bias.copy_(old_head.bias[keep_idx])
+            model.set_output_embeddings(new_head)
+        else:
+            new_head = nn.Linear(
+                old_head.in_features, new_vocab_size, bias=(old_head.bias is not None),
+                dtype=old_head.weight.dtype, device=old_head.weight.device,
+            )
+            with torch.no_grad():
+                new_head.weight.copy_(old_head.weight[keep_idx])
+                if old_head.bias is not None:
+                    new_head.bias.copy_(old_head.bias[keep_idx])
+            model.set_output_embeddings(new_head)
+
+    # Remap special token IDs and vocab_size across model configs
+    cfgs = [model.config]
+    for sub_name in ("text_config", "language_config", "llm_config"):
+        sub = getattr(model.config, sub_name, None)
+        if sub is not None:
+            cfgs.append(sub)
+    if hasattr(model, "generation_config") and model.generation_config is not None:
+        cfgs.append(model.generation_config)
+    for cfg in cfgs:
+        if hasattr(cfg, "vocab_size"):
+            cfg.vocab_size = new_vocab_size
+        for attr in ("bos_token_id", "eos_token_id", "pad_token_id", "image_token_id", "video_token_id", "vision_start_token_id", "vision_end_token_id"):
+            val = getattr(cfg, attr, None)
+            if isinstance(val, int) and val in old_to_new:
+                setattr(cfg, attr, old_to_new[val])
+            elif isinstance(val, list):
+                setattr(cfg, attr, [old_to_new[v] for v in val if v in old_to_new])
+    return new_vocab_size
+
+
 def load_stage2_reranker(
     model_name: str,
     device: str = "cuda",
@@ -265,6 +366,7 @@ def load_stage2_reranker(
     instruct: str = DEFAULT_INSTRUCT,
     reranker_lora: str | None = None,
     label_multi_images: bool = False,
+    prune_vocab: int | None = None,
 ):
     """Dispatch pointwise (Qwen3/InternVL3) vs listwise (LightOn-rerank-LW) Stage 2 reranker."""
     lower = model_name.lower()
@@ -272,5 +374,5 @@ def load_stage2_reranker(
         return LightOnListwiseReranker.from_pretrained(model_name, device=device, lora_path=reranker_lora)
     return Qwen3VLReranker.from_pretrained(
         model_name, device=device, system_prompt=system_prompt, instruct=instruct,
-        lora_path=reranker_lora, label_multi_images=label_multi_images,
+        lora_path=reranker_lora, label_multi_images=label_multi_images, prune_vocab=prune_vocab,
     )

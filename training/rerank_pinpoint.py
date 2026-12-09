@@ -23,6 +23,7 @@ def _rerank_worker(rank: int, world_size: int, rcfg: RerankerConfig, q_items: li
     reranker = load_stage2_reranker(
         rcfg.name, device=device, system_prompt=rcfg.system_prompt, instruct=rcfg.instruct,
         reranker_lora=rcfg.lora_path, label_multi_images=rcfg.label_multi_images,
+        prune_vocab=rcfg.prune_vocab,
     )
     sub_qs = q_items[rank::world_size]
     probs_map = {}
@@ -48,6 +49,7 @@ def main():
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--lora-adapter", default=None)
     parser.add_argument("--reranker-lora", default=None)
+    parser.add_argument("--prune-vocab", type=int, default=None, help="Prune Stage 2 BPE vocab to N tokens")
     parser.add_argument("--stage1-cache", default=None, help="Path to load/save Stage 1 candidates (.pt)")
     parser.add_argument("--stage1-only", action="store_true", help="Only build Stage 1 cache, Oracle Hit@K & breakdown")
     parser.add_argument("--two-image-only", action="store_true", help="Filter PinPoint to 2-image queries only")
@@ -136,7 +138,7 @@ def main():
     rcfg = RerankerConfig(
         top_c=args.top_c, top_c_two_image=args.top_c_two_image,
         batch_size=args.batch_size, lora_path=args.reranker_lora,
-        label_multi_images=args.label_two_images,
+        label_multi_images=args.label_two_images, prune_vocab=args.prune_vocab,
     )
     if args.reranker_model:
         rcfg.name = args.reranker_model
@@ -154,6 +156,7 @@ def main():
         reranker = load_stage2_reranker(
             rcfg.name, device=args.device, system_prompt=rcfg.system_prompt, instruct=rcfg.instruct,
             reranker_lora=rcfg.lora_path, label_multi_images=rcfg.label_multi_images,
+            prune_vocab=rcfg.prune_vocab,
         )
         s2_params = sum(p.numel() for p in reranker.parameters())
         for q in data.queries:

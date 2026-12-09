@@ -3,6 +3,7 @@ import argparse
 import csv
 import json
 from pathlib import Path
+import time
 import zipfile
 import torch
 
@@ -10,7 +11,9 @@ from ml.config import Qwen3ModelConfig, RerankerConfig
 from ml.pipeline import fuse_and_rerank
 from ml.reranker import load_stage2_reranker
 from ml.retriever import Qwen3VLRetriever, VectorSearch
+from training.datasets.cirr import load_cirr
 from training.datasets.cirr_public import load_cirr_public
+from training.evaluate import evaluate_predictions
 
 
 def write_submission_zip(predictions: dict[str, list[str]], queries, csv_path: Path, zip_path: Path | None = None):
@@ -61,7 +64,7 @@ def _rerank_worker(rank: int, world_size: int, rcfg: RerankerConfig, queries: li
     torch.cuda.set_device(rank)
     reranker = load_stage2_reranker(
         rcfg.name, device=device, system_prompt=rcfg.system_prompt, instruct=rcfg.instruct,
-        reranker_lora=rcfg.lora_path,
+        reranker_lora=rcfg.lora_path, prune_vocab=rcfg.prune_vocab,
     )
     probs = {}
     for q in queries[rank::world_size]:
@@ -69,19 +72,23 @@ def _rerank_worker(rank: int, world_size: int, rcfg: RerankerConfig, queries: li
         probs[q.query_id] = reranker.score_candidates(
             [gallery[r] for r in q.reference_ids], q.instruction, [gallery[c] for c in cids], batch_size=rcfg.batch_size
         )
-    torch.save({"probs": probs}, Path(out_dir) / f"s2_rank_{rank}.pt")
+    torch.save({"probs": probs, "params": sum(p.numel() for p in reranker.parameters())}, Path(out_dir) / f"s2_rank_{rank}.pt")
 
 
 def main():
     parser = argparse.ArgumentParser(description="CIRR-Public Inference & Submission Generator")
-    parser.add_argument("--public-source", required=True, help="Path to public-inputs.zip, cirr-public-data.zip, or extracted dir")
-    parser.add_argument("--image-root", required=True, help="Root folder containing dev/ images from CIRR")
+    parser.add_argument("--public-source", default=None, help="Path to public-inputs.zip, cirr-public-data.zip, or extracted dir")
+    parser.add_argument("--image-root", default=None, help="Root folder containing dev/ images from CIRR")
+    parser.add_argument("--cirr-val-root", default=None, help="Optional CIRR root (anhngzv/cirr-cir) to eval val split directly")
+    parser.add_argument("--max-queries", type=int, default=0, help="Limit queries for fast CIRR eval (0 = all)")
+    parser.add_argument("--stage1-cache", default=None, help="Optional Stage 1 predictions/scores cache (.pt)")
     parser.add_argument("--out-dir", default="checkpoints/cirr_public")
     parser.add_argument("--lora-adapter", default=None)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--rerank", action="store_true")
     parser.add_argument("--reranker-model", default=None)
     parser.add_argument("--reranker-lora", default=None)
+    parser.add_argument("--prune-vocab", type=int, default=None, help="Prune Stage 2 BPE vocab to N tokens (e.g. 20000)")
     parser.add_argument("--top-c", type=int, default=20)
     parser.add_argument("--rerank-batch-size", type=int, default=2)
     parser.add_argument("--alpha", type=float, default=0.3)
@@ -90,72 +97,98 @@ def main():
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    data = load_cirr_public(args.public_source, args.image_root, split="val")
-    print(f"Loaded CIRR-Public: {len(data.queries)} queries, {len(data.gallery)} gallery images")
+    if args.cirr_val_root:
+        data = load_cirr(args.cirr_val_root, split="val")
+        if args.max_queries > 0:
+            data.queries = data.queries[:args.max_queries]
+    else:
+        assert args.public_source and args.image_root, "Provide --cirr-val-root or (--public-source and --image-root)"
+        data = load_cirr_public(args.public_source, args.image_root, split="val")
+        if args.max_queries > 0:
+            data.queries = data.queries[:args.max_queries]
+    print(f"Loaded CIRR: {len(data.queries)} queries, {len(data.gallery)} gallery images")
 
     qcfg = Qwen3ModelConfig()
     num_gpus = torch.cuda.device_count() if torch.device(args.device).type == "cuda" else 0
-    if num_gpus > 1:
-        import torch.multiprocessing as mp
-        gallery_items = sorted(data.gallery.items())
-        mp.spawn(
-            _stage1_worker,
-            args=(num_gpus, qcfg, gallery_items, data.queries, data.gallery, args.batch_size, str(out_dir), args.lora_adapter),
-            nprocs=num_gpus, join=True,
-        )
-        g_ids, g_embs, q_pairs = [], [], []
-        for r in range(num_gpus):
-            p = torch.load(out_dir / f"s1_rank_{r}.pt", map_location="cpu", weights_only=True)
-            g_ids.extend(p["g_ids"])
-            if len(p["g_emb"]):
-                g_embs.append(p["g_emb"])
-            for idx, emb in zip(p["q_indices"], p["q_emb"]):
-                q_pairs.append((idx, emb))
-        g_emb = torch.cat(g_embs, dim=0)
-        q_pairs.sort(key=lambda x: x[0])
-        q_emb = torch.stack([e for _, e in q_pairs], dim=0)
+    cache_path = Path(args.stage1_cache) if args.stage1_cache else None
+    if cache_path and cache_path.is_file():
+        cached = torch.load(cache_path, map_location="cpu", weights_only=True)
+        predictions, scores_map, s1_params = cached["preds"], cached["scores"], cached["stage1_params"]
+        print(f"Loaded Stage 1 cache from {cache_path}")
     else:
-        s1 = Qwen3VLRetriever.from_pretrained(
-            qcfg.name, device=args.device, embed_dim=qcfg.embed_dim,
-            query_instruction=qcfg.query_instruction, gallery_instruction=qcfg.gallery_instruction,
-            use_system_prompt=qcfg.use_system_prompt, add_generation_prompt=qcfg.add_generation_prompt,
-            lora_adapter=args.lora_adapter,
+        if num_gpus > 1:
+            import torch.multiprocessing as mp
+            gallery_items = sorted(data.gallery.items())
+            mp.spawn(
+                _stage1_worker,
+                args=(num_gpus, qcfg, gallery_items, data.queries, data.gallery, args.batch_size, str(out_dir), args.lora_adapter),
+                nprocs=num_gpus, join=True,
+            )
+            g_ids, g_embs, q_pairs = [], [], []
+            for r in range(num_gpus):
+                p = torch.load(out_dir / f"s1_rank_{r}.pt", map_location="cpu", weights_only=True)
+                g_ids.extend(p["g_ids"])
+                if len(p["g_emb"]):
+                    g_embs.append(p["g_emb"])
+                for idx, emb in zip(p["q_indices"], p["q_emb"]):
+                    q_pairs.append((idx, emb))
+            g_emb = torch.cat(g_embs, dim=0)
+            q_pairs.sort(key=lambda x: x[0])
+            q_emb = torch.stack([e for _, e in q_pairs], dim=0)
+            s1_params = 2127532032
+        else:
+            s1 = Qwen3VLRetriever.from_pretrained(
+                qcfg.name, device=args.device, embed_dim=qcfg.embed_dim,
+                query_instruction=qcfg.query_instruction, gallery_instruction=qcfg.gallery_instruction,
+                use_system_prompt=qcfg.use_system_prompt, add_generation_prompt=qcfg.add_generation_prompt,
+                lora_adapter=args.lora_adapter,
+            )
+            g_ids = sorted(data.gallery.keys())
+            g_emb = s1.encode_gallery_paths([data.gallery[i] for i in g_ids], batch_size=args.batch_size)
+            q_emb = s1.encode_queries(data.queries, data.gallery, batch_size=args.batch_size)
+            s1_params = sum(p.numel() for p in s1.parameters())
+            del s1
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        search = VectorSearch(g_ids, g_emb.to(args.device))
+        ranked_ids, ranked_scores = search.search(
+            q_emb.to(args.device), k=50, exclude_ids=[set(q.reference_ids) for q in data.queries]
         )
-        g_ids = sorted(data.gallery.keys())
-        g_emb = s1.encode_gallery_paths([data.gallery[i] for i in g_ids], batch_size=args.batch_size)
-        q_emb = s1.encode_queries(data.queries, data.gallery, batch_size=args.batch_size)
-        del s1
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        predictions = {q.query_id: r for q, r in zip(data.queries, ranked_ids)}
+        scores_map = {q.query_id: s for q, s in zip(data.queries, ranked_scores)}
+        if cache_path:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            torch.save({"preds": predictions, "scores": scores_map, "stage1_params": s1_params}, cache_path)
 
-    search = VectorSearch(g_ids, g_emb.to(args.device))
-    ranked_ids, ranked_scores = search.search(
-        q_emb.to(args.device), k=50, exclude_ids=[set(q.reference_ids) for q in data.queries]
-    )
-    predictions = {q.query_id: r for q, r in zip(data.queries, ranked_ids)}
-    scores_map = {q.query_id: s for q, s in zip(data.queries, ranked_scores)}
-
+    s1_metrics = evaluate_predictions(predictions, data.queries, ks=(1, 5, 10, 25, 50)) if args.cirr_val_root else None
+    s2_params, rerank_secs = 0, 0.0
     if args.rerank:
         rcfg = RerankerConfig(
             top_c=args.top_c, batch_size=args.rerank_batch_size,
-            fusion_alpha=args.alpha, lora_path=args.reranker_lora,
+            fusion_alpha=args.alpha, lora_path=args.reranker_lora, prune_vocab=args.prune_vocab,
         )
         if args.reranker_model:
             rcfg.name = args.reranker_model
+        t0 = time.perf_counter()
         probs_map = {}
         if num_gpus > 1:
             import torch.multiprocessing as mp
             mp.spawn(_rerank_worker, args=(num_gpus, rcfg, data.queries, data.gallery, predictions, str(out_dir)),
                      nprocs=num_gpus, join=True)
             for r in range(num_gpus):
-                probs_map.update(torch.load(out_dir / f"s2_rank_{r}.pt", map_location="cpu", weights_only=True)["probs"])
+                pl = torch.load(out_dir / f"s2_rank_{r}.pt", map_location="cpu", weights_only=True)
+                probs_map.update(pl["probs"])
+                s2_params = pl["params"]
         else:
-            reranker = load_stage2_reranker(rcfg.name, device=args.device, system_prompt=rcfg.system_prompt, instruct=rcfg.instruct, reranker_lora=rcfg.lora_path)
+            reranker = load_stage2_reranker(rcfg.name, device=args.device, system_prompt=rcfg.system_prompt, instruct=rcfg.instruct, reranker_lora=rcfg.lora_path, prune_vocab=rcfg.prune_vocab)
+            s2_params = sum(p.numel() for p in reranker.parameters())
             for q in data.queries:
                 cids = predictions[q.query_id][:rcfg.top_c]
                 probs_map[q.query_id] = reranker.score_candidates(
                     [data.gallery[r] for r in q.reference_ids], q.instruction, [data.gallery[c] for c in cids], batch_size=rcfg.batch_size
                 )
+        rerank_secs = time.perf_counter() - t0
         predictions = {
             q.query_id: fuse_and_rerank(
                 predictions[q.query_id][:rcfg.top_c],
@@ -166,6 +199,16 @@ def main():
             )
             for q in data.queries
         }
+
+    if args.cirr_val_root:
+        s2_metrics = evaluate_predictions(predictions, data.queries, ks=(1, 5, 10, 25, 50))
+        summary = {
+            "stage1_params": s1_params, "stage2_params": s2_params, "total_params": s1_params + s2_params,
+            "rerank_seconds": rerank_secs, "seconds_per_query": rerank_secs / max(1, len(data.queries)),
+            "stage1_only": s1_metrics, "reranked": s2_metrics,
+        }
+        (out_dir / "cirr_eval_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print(json.dumps(summary, indent=2))
 
     csv_path = out_dir / "submission.csv"
     zip_path = out_dir / "submission.zip"

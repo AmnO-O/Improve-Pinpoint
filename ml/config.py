@@ -34,6 +34,7 @@ class RerankerConfig:
     dtype: str = "float16"
     lora_path: str | None = None
     label_multi_images: bool = False
+    prune_vocab: int | None = None
 
 
 @dataclass

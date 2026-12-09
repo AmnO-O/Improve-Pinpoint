@@ -521,3 +521,62 @@ def test_two_image_prompt_labeling(tmp_path):
     r2 = rer.build_pair_conversation("pair <img1> with <img2>", 2)[1]["content"]
     assert [x.get("text") for x in r1 if "text" in x][:2] == [f"<Instruct>: {rer.instruct}\n<Query>: ", "edit single\n<Document>: "]
     assert [x.get("text") for x in r2 if "text" in x] == [f"<Instruct>: {rer.instruct}\n<Query>: ", "<img1>: ", "<img2>: ", "pair <img1> with <img2>\n<Document>: "]
+
+
+def test_prune_qwen_reranker_vocab_lossless_bpe_and_logits():
+    import torch
+    from tokenizers import Tokenizer
+    from tokenizers.models import BPE
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import PreTrainedConfig, PreTrainedTokenizerFast
+    from ml.reranker import prune_qwen_reranker_vocab
+
+    vocab = {"y": 0, "e": 1, "s": 2, "ye": 3, "yes": 4, "n": 5, "o": 6, "no": 7, "x": 8, "z": 9, "w": 10, "<|img|>": 11}
+    tok = Tokenizer(BPE(vocab=vocab, merges=[("y", "e"), ("ye", "s"), ("n", "o")]))
+    tok.pre_tokenizer = Whitespace()
+    tok.add_special_tokens(["<|img|>"])
+    fast_tok = PreTrainedTokenizerFast(tokenizer_object=tok, eos_token="<|img|>")
+
+    class _FakeLM(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = PreTrainedConfig(vocab_size=12, tie_word_embeddings=True, image_token_id=11)
+            self.embed = torch.nn.Embedding(12, 4)
+            self.head = torch.nn.Linear(4, 12, bias=False)
+            torch.manual_seed(0)
+            with torch.no_grad():
+                self.embed.weight.copy_(torch.randn(12, 4))
+            self.head.weight = self.embed.weight
+
+        def get_input_embeddings(self):
+            return self.embed
+
+        def set_input_embeddings(self, new_emb):
+            self.embed = new_emb
+
+        def get_output_embeddings(self):
+            return self.head
+
+        def set_output_embeddings(self, new_head):
+            self.head = new_head
+
+        def forward(self, input_ids):
+            return self.head(self.embed(input_ids))
+
+    model = _FakeLM()
+    old_yes, old_no = fast_tok.encode("yes")[0], fast_tok.encode("no")[0]
+    old_ids = torch.tensor([fast_tok.encode("y e <|img|>")])
+    old_logits = model(old_ids)[0, -1]
+    old_diff = float(old_logits[old_yes] - old_logits[old_no])
+
+    # Keep first 8 BPE IDs (0..7) + special token <|img|> (11) -> drops x,z,w (8,9,10) -> new size 9
+    new_size = prune_qwen_reranker_vocab(model, fast_tok, keep_bpe_tokens=8)
+    assert new_size == 9
+    assert model.config.vocab_size == 9
+    assert model.config.image_token_id == 8  # old ID 11 remapped to index 8
+    new_yes, new_no = fast_tok.encode("yes")[0], fast_tok.encode("no")[0]
+    new_ids = torch.tensor([fast_tok.encode("y e <|img|>")])
+    assert new_ids.tolist() == [[0, 1, 8]]
+    new_logits = model(new_ids)[0, -1]
+    new_diff = float(new_logits[new_yes] - new_logits[new_no])
+    assert abs(old_diff - new_diff) < 1e-5
