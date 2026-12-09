@@ -347,9 +347,12 @@ def prune_qwen_reranker_vocab(model, processor, keep_bpe_tokens: int = 20000):
             cfgs.append(sub)
     if hasattr(model, "generation_config") and model.generation_config is not None:
         cfgs.append(model.generation_config)
-    for cfg in cfgs:
+    for cfg in cfgs + [processor, tokenizer]:
         if hasattr(cfg, "vocab_size"):
-            cfg.vocab_size = new_vocab_size
+            try:
+                cfg.vocab_size = new_vocab_size
+            except AttributeError:
+                pass
         for attr in ("bos_token_id", "eos_token_id", "pad_token_id", "image_token_id", "video_token_id", "vision_start_token_id", "vision_end_token_id"):
             val = getattr(cfg, attr, None)
             if isinstance(val, int) and val in old_to_new:
