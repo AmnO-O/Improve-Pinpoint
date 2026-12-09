@@ -18,6 +18,7 @@ from ml.reranker import DEFAULT_INSTRUCT, DEFAULT_SYSTEM_PROMPT, Qwen3VLReranker
 from ml.retriever import Qwen3VLRetriever, VectorSearch
 from training.datasets.cirr import load_cirr, split_cirr_train_dev
 from training.evaluate import evaluate_predictions
+from training.predict_cirr_public import _stage1_worker
 from training.train_stage1 import make_warmup_cosine_scheduler, seed_everything
 from training.train_stage2_lighton import apply_causal_lora
 
@@ -98,23 +99,47 @@ def _score_pair_chunk(model, processor, yes_id: int, no_id: int, prompt_text: st
     return last_logits[:, yes_id] - last_logits[:, no_id]
 
 
-def mine_stage1_candidates(queries: list, gallery: dict, lora_adapter: str | None, top_c: int, device: str) -> dict[str, list[str]]:
-    """Run Stage 1 Qwen3-VL-Embedding-2B to mine Top-C hard negatives on CIRR train/dev."""
+def mine_stage1_candidates(queries: list, gallery: dict, lora_adapter: str | None, top_c: int, device: str, tmp_dir: Path | None = None) -> dict[str, list[str]]:
+    """Run Stage 1 Qwen3-VL-Embedding-2B (using all GPUs via mp.spawn) to mine Top-C hard negatives."""
     qcfg = Qwen3ModelConfig()
-    s1 = Qwen3VLRetriever.from_pretrained(
-        qcfg.name, device=device, embed_dim=qcfg.embed_dim,
-        query_instruction=qcfg.query_instruction, gallery_instruction=qcfg.gallery_instruction,
-        use_system_prompt=qcfg.use_system_prompt, add_generation_prompt=qcfg.add_generation_prompt,
-        lora_adapter=lora_adapter,
-    )
-    g_ids = sorted(gallery.keys())
-    g_emb = s1.encode_gallery_paths([gallery[i] for i in g_ids], batch_size=8)
-    q_emb = s1.encode_queries(queries, gallery, batch_size=8)
+    num_gpus = torch.cuda.device_count() if torch.device(device).type == "cuda" else 0
+    if num_gpus > 1:
+        import torch.multiprocessing as mp
+        work_dir = tmp_dir or Path("checkpoints/qwen3_lce")
+        work_dir.mkdir(parents=True, exist_ok=True)
+        gallery_items = sorted(gallery.items())
+        mp.spawn(
+            _stage1_worker,
+            args=(num_gpus, qcfg, gallery_items, queries, gallery, 16, str(work_dir), lora_adapter),
+            nprocs=num_gpus, join=True,
+        )
+        g_ids, g_embs, q_pairs = [], [], []
+        for r in range(num_gpus):
+            p = torch.load(work_dir / f"s1_rank_{r}.pt", map_location="cpu", weights_only=True)
+            g_ids.extend(p["g_ids"])
+            if len(p["g_emb"]):
+                g_embs.append(p["g_emb"])
+            for idx, emb in zip(p["q_indices"], p["q_emb"]):
+                q_pairs.append((idx, emb))
+        g_emb = torch.cat(g_embs, dim=0)
+        q_pairs.sort(key=lambda x: x[0])
+        q_emb = torch.stack([e for _, e in q_pairs], dim=0)
+    else:
+        s1 = Qwen3VLRetriever.from_pretrained(
+            qcfg.name, device=device, embed_dim=qcfg.embed_dim,
+            query_instruction=qcfg.query_instruction, gallery_instruction=qcfg.gallery_instruction,
+            use_system_prompt=qcfg.use_system_prompt, add_generation_prompt=qcfg.add_generation_prompt,
+            lora_adapter=lora_adapter,
+        )
+        g_ids = sorted(gallery.keys())
+        g_emb = s1.encode_gallery_paths([gallery[i] for i in g_ids], batch_size=16)
+        q_emb = s1.encode_queries(queries, gallery, batch_size=16)
+        del s1
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
     search = VectorSearch(g_ids, g_emb.to(device))
     ranked_ids, _ = search.search(q_emb.to(device), k=top_c, exclude_ids=[set(q.reference_ids) for q in queries])
-    del s1
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
     return {q.query_id: r for q, r in zip(queries, ranked_ids)}
 
 
@@ -153,6 +178,7 @@ def main():
     parser.add_argument("--eval-every", type=int, default=50)
     parser.add_argument("--eval-queries", type=int, default=200)
     parser.add_argument("--max-pixels", type=int, default=448 * 448)
+    parser.add_argument("--mine-only", action="store_true", help="Only mine Stage 1 hard negatives using all GPUs and exit")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
@@ -182,10 +208,12 @@ def main():
     mined_path = Path(args.mined_cache)
     if rank == 0 and not mined_path.is_file():
         print(f"Mining Stage 1 Top-{args.top_c} hard negatives for {len(train_queries)} train + {len(dev_queries)} dev queries...")
-        mined_map = mine_stage1_candidates(train_queries + dev_queries, full_train.gallery, args.stage1_lora, args.top_c, str(device))
+        mined_map = mine_stage1_candidates(train_queries + dev_queries, full_train.gallery, args.stage1_lora, args.top_c, str(device), tmp_dir=out_dir)
         mined_path.parent.mkdir(parents=True, exist_ok=True)
         torch.save(mined_map, mined_path)
         print(f"Saved mined hard negatives to {mined_path}")
+    if args.mine_only:
+        return
     if world_size > 1:
         dist.barrier()
     mined_map = torch.load(mined_path, map_location="cpu", weights_only=True)
