@@ -161,6 +161,62 @@
 
 ---
 
+## Phase 4a: P0 Scale-Up Benchmark on PinPoint (1,000 Stratified Queries, `top-c = 20`)
+
+- **Kernel**: `ieltsmater/improve-pinpoint-p0-1000q` (`2x T4 GPU`, Stage 1 cached to `pinpoint_1000q_stage1_cache.pt`).
+- **Pipeline**: Stage 1 `Qwen3-VL-Embedding-2B + PEFT LoRA` (`2.13B`) $\rightarrow$ Stage 2 `Qwen/Qwen3-VL-Reranker-2B` zero-shot (`2.13B`, `2,219.7s` = `2.22s/query`).
+- **Stage 1 Oracle `Hit@K`**: `Hit@1 = 0.375` $\rightarrow$ `Hit@5 = 0.560` $\rightarrow$ `Hit@10 = 0.633` $\rightarrow$ **`Hit@20 = 0.689`** $\rightarrow$ **`Hit@30 = 0.727 (+3.8%)`** $\rightarrow$ `Hit@50 = 0.764`.
+
+### Overall Results (1,000 Stratified PinPoint Queries)
+
+| Configuration | Precision@1 | mAP@5 (official) | mAP@10 (official) | Hit@5 | Hit@10 | NegRecall@1 *(lower is better)* |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Stage 1 Only (`LoRA`)** | 0.3750 (37.5%) | — *(quick: 0.2621)* | 0.2276 *(quick: 0.2312)* | 0.560 | 0.633 | **0.0950** *(Phase 2)* |
+| `+ Reranker (α = 0.0)` | 0.4010 (40.1%) | 0.2869 | 0.2572 | 0.595 | 0.647 | 0.1370 |
+| **`+ Score Fusion (α = 0.3)`** | **0.4110 (41.1%)** | **0.2967** | **0.2634** | **0.611** | **0.655** | 0.1190 |
+| `+ Score Fusion (α = 0.5)` | 0.4060 (40.6%) | 0.2878 | 0.2573 | 0.603 | 0.655 | 0.1110 |
+| `+ Score Fusion (α = 0.7)` | 0.3880 (38.8%) | 0.2765 | 0.2466 | 0.578 | 0.649 | **0.1060** |
+
+### Breakdown: `1_image` (871q) vs. `2_images` (129q) at `α = 0.3`
+
+| Subset | Stage 1 Hit@1 | **α = 0.3 Hit@1** | mAP@10 (quick) | Oracle Hit@20 / @30 / @50 |
+| :--- | :---: | :---: | :---: | :---: |
+| **`1_image` (871q)** | 41.68% | **45.24% (+3.56%)** | 0.2980 | 73.71% / 77.84% / 81.06% |
+| **`2_images` (129q)** | 9.30% | **13.18% (+3.88%)** | 0.0603 | 36.43% / 37.98% / 44.96% |
+
+---
+
+## Phase 4b: Two-Image `<img1>:` / `<img2>:` Prompt Labeling A/B (All 1,006 Two-Image PinPoint Queries)
+
+- **Kernel**: `ieltsmater/improve-pinpoint-two-image-ab` (`2x T4 GPU`, zero additional training).
+- **Finding**: PinPoint 2-image instructions explicitly reference `<img1>` and `<img2>` in text, but images were previously fed unlabeled (`[img][img]`). Prepending `"<img1>: "` / `"<img2>: "` in Stage 1 + Stage 2 (and expanding `top-c = 50` for 2-image queries) yields significant training-free gains:
+
+### Stage 1 Oracle `Hit@K` & Stage 2 + Fusion (`α = 0.3`) on 1,006 Two-Image Queries
+
+| Configuration | Stage 1 Hit@20 / @30 / @50 | Stage 2 Hit@1 | mAP@5 (quick) | mAP@10 (quick) | **mAP@10 (official)** | Hit@10 | Recall@10 (official) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Baseline (unlabeled, `top-c=30`)** | 42.05% / 46.72% / 51.59% | 16.00% | 0.1012 | 0.0885 | 0.0864 | 38.17% | 0.1113 |
+| **Labeled `<img1>/<img2>` (`top-c=30`)** | **44.43% / 49.11% / 54.47%** | **16.10%** | 0.1089 | 0.0960 *(+8.5% rel)* | — | 39.66% | — |
+| **Labeled `<img1>/<img2>` (`top-c=50`)** | **44.43% / 49.11% / 54.47%** | 16.00% *(α=0: 16.10%)* | **0.1117** | **0.0984 *(+11.2% rel)*** | **0.0962 (+11.3% rel)** | **40.36%** | **0.1241 (+11.5% rel)** |
+
+---
+
+## Phase 4c: P1 `Qwen3-VL-Reranker-2B` LCE + GradCache LoRA (Trained on CIRR, Evaluated on `CIRR-dev`)
+
+- **Kernel**: `ieltsmater/improve-pinpoint-p1-qwen3-lce` v2 (`2x T4 GPU` DDP, `200` steps, `grad_accum=4`, `lr=1e-5`, LoRA `r=8`, `1 pos + 7` Stage-1-mined hard negatives, `micro_batch=2` GradCache, `CIRR-dev` split strictly from `CIRR train`).
+
+| Step | CIRR-dev Hit@1 | Hit@5 | mAP@5 | Hit@10 | mAP@10 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Step 0 (Zero-shot)** | **0.4150** | 0.5850 | 0.4786 | 0.7350 | 0.4994 |
+| Step 50 | 0.4100 | 0.5900 | 0.4790 | 0.7350 | 0.4993 |
+| Step 100 | 0.4050 | 0.5950 | 0.4776 | 0.7350 | 0.4974 |
+| Step 150 | 0.4050 | 0.5950 | 0.4792 | 0.7400 | 0.4997 |
+| **Step 200 (`last_adapter`)** | 0.4100 | **0.5950 (+1.0%)** | **0.4814** | **0.7450 (+1.0%)** | **0.5025 (+0.0031)** |
+
+> **Takeaway**: Fine-tuning `Qwen3-VL-Reranker-2B` with LCE on CIRR gave only marginal gains in Top-5/Top-10 (`Hit@10 +1.0%`, `mAP@10 +0.0031`) while `Hit@1` stayed flat (`0.410` vs `0.415`), largely due to CIRR's single-target false negatives inside Stage 1 Top-30 and the strong zero-shot calibration of `Qwen3-VL-Reranker-2B`. *(Trailing PinPoint cell failed with a transient 1-image Pinterest download `KeyError` against the cached P0 Stage 1 file.)*
+
+---
+
 ## Architecture Decision (Decision Gate 1)
 
 - **`BAAI/BGE-VL-large` is insufficient as Stage 1 for PinPoint**: At 21,503 gallery images with realistic category proportions (Swap, 2-image Composition, Negation, and hard negatives), `BGE-VL-large` only reaches `Hit@50 = 12.5%` and `mAP@10 = 0.0059`. A Stage 2 reranker cannot recover targets that never enter Stage 1 top-50.
