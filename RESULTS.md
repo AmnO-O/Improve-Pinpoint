@@ -222,3 +222,21 @@
 - **`BAAI/BGE-VL-large` is insufficient as Stage 1 for PinPoint**: At 21,503 gallery images with realistic category proportions (Swap, 2-image Composition, Negation, and hard negatives), `BGE-VL-large` only reaches `Hit@50 = 12.5%` and `mAP@10 = 0.0059`. A Stage 2 reranker cannot recover targets that never enter Stage 1 top-50.
 - **New Primary Stage 1 Backbone**: Switch Stage 1 to **`Qwen/Qwen3-VL-Embedding-2B`** (`2.13B` params, within the `<= 4B` budget), using 2-GPU parallel encoding (`T4 × 2`) to halve indexing time.
 - **Stage 2 Constraint**: Because Stage 1 uses `2.13B` parameters, any optional Stage 2 reranker must stay **`<= 1.8B` parameters** (e.g., a lightweight cross-encoder / `PatchReranker` or sub-1.8B VLM) so total pipeline parameters remain strictly `<= 4B`.
+
+---
+
+## Final Summary & Key Decisions (Decision Gate 2)
+
+| Track | Best Configuration | Params | Key Metric | Delta vs. Baseline |
+| :--- | :--- | :---: | :---: | :---: |
+| **PinPoint 1,000q (Overall)** | `Qwen3-VL-2B + LoRA` $\rightarrow$ `Qwen3-VL-Reranker-2B` (`top-c=20`, `α=0.3`) | 4.26B | `P@1 = 0.4110`, `mAP@10 = 0.2634` | `+3.6% P@1`, `+15.7% rel mAP@10` vs. Stage 1 LoRA |
+| **PinPoint 1,006q (2-Image Only)** | Same + `<img1>:`/`<img2>:` labeling + `top-c=50` *(0 train)* | 4.26B | `mAP@10 = 0.0962`, `Hit@10 = 0.4036` | **`+11.3% rel mAP@10`**, `+2.88% Stage 1 Hit@50` |
+| **CIRR-Public (`4,181`q, $\le 4\text{B}$)** | `Qwen3-VL-2B + LoRA` $\rightarrow$ `LightOn-LW-0.8B + LoRA` (`α=0.3`) | **2.98B** | `overall = 0.678508`, `R@1 = 0.5114` | `+8.52% R@1` vs. `BGE-VL-large` |
+| **CIRR-Public (`4,181`q, Best)** | `Qwen3-VL-2B + LoRA` $\rightarrow$ `Qwen3-VL-Reranker-2B` (`α=0.3`) | 4.26B | **`overall = 0.701855`**, **`R@1 = 0.5417`** | **`+11.55% R@1`** vs. `BGE-VL-large` |
+
+### Core Engineering Takeaways
+1. **Stage 1 PEFT LoRA (`fp32` InfoNCE + CIRR hard negatives)** cut top-1 hard-negative confusion in half (`NegRecall@1`: `19.4% -> 9.5%`) and boosted `P@1` by `+3.5%` on 1,000q PinPoint.
+2. **Pointwise (`Qwen3-VL-Reranker-2B`) beats Listwise (`LightOn-LW-0.8B`)** in both accuracy (`0.7019` vs `0.6785` CIRR-Public; `52.5%` vs `49.5%` PinPoint 200q) and speed (`2.2–2.5s/q` vs `5.5s/q`). `OpenGVLab/InternVL3-1B-hf` OOM'd on T4 15GB due to dynamic multi-tile vision tokens.
+3. **Training-free `<img1>:` / `<img2>:` prompt labeling** directly fixed multi-image reference grounding in PinPoint, raising 2-image `mAP@10` by `+11.3%` relative across all 1,006 two-image queries.
+4. **Score Fusion (`α = 0.3`, `zscore(s1) + zscore(logit(p))`)** consistently outperformed pure Stage 2 (`α = 0.0`) across all tested rerankers and datasets.
+5. **Stage 2 LoRA fine-tuning on CIRR**: improved in-domain CIRR (`LightOn`: `+10%` 4-way Top-1; `Qwen3-Reranker` LCE: `+1%` Hit@5/Hit@10, `+0.0031` mAP@10) but had limited/negative transfer to PinPoint `P@1` due to CIRR's single-image, single-target false-negative distribution.
