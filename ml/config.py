@@ -35,6 +35,7 @@ class RerankerConfig:
     lora_path: str | None = None
     label_multi_images: bool = False
     prune_vocab: int | None = None
+    max_pixels: int = 448 * 448
 
 
 @dataclass

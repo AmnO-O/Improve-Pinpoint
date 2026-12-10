@@ -64,7 +64,7 @@ def _rerank_worker(rank: int, world_size: int, rcfg: RerankerConfig, queries: li
     torch.cuda.set_device(rank)
     reranker = load_stage2_reranker(
         rcfg.name, device=device, system_prompt=rcfg.system_prompt, instruct=rcfg.instruct,
-        reranker_lora=rcfg.lora_path, prune_vocab=rcfg.prune_vocab,
+        reranker_lora=rcfg.lora_path, prune_vocab=rcfg.prune_vocab, max_pixels=rcfg.max_pixels,
     )
     probs = {}
     for q in queries[rank::world_size]:
@@ -91,6 +91,8 @@ def main():
     parser.add_argument("--prune-vocab", type=int, default=None, help="Prune Stage 2 BPE vocab to N tokens (e.g. 20000)")
     parser.add_argument("--top-c", type=int, default=20)
     parser.add_argument("--rerank-batch-size", type=int, default=2)
+    parser.add_argument("--max-pixels", type=int, default=448 * 448, help="Max pixels per image in Stage 2 reranker")
+    parser.add_argument("--rerank-instruct", default=None, help="Optional custom <Instruct> string for Stage 2 reranker")
     parser.add_argument("--alpha", type=float, default=0.3)
     parser.add_argument("--fusion-weights", default=None, help="Optional 5 comma-separated weights: w_z1,w_z2,w_rrf_s1,w_raw_s1,w_raw_s2_logit")
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
@@ -168,7 +170,10 @@ def main():
         rcfg = RerankerConfig(
             top_c=args.top_c, batch_size=args.rerank_batch_size,
             fusion_alpha=args.alpha, lora_path=args.reranker_lora, prune_vocab=args.prune_vocab,
+            max_pixels=args.max_pixels,
         )
+        if args.rerank_instruct:
+            rcfg.instruct = args.rerank_instruct
         if args.reranker_model:
             rcfg.name = args.reranker_model
         t0 = time.perf_counter()
@@ -182,7 +187,7 @@ def main():
                 probs_map.update(pl["probs"])
                 s2_params = pl["params"]
         else:
-            reranker = load_stage2_reranker(rcfg.name, device=args.device, system_prompt=rcfg.system_prompt, instruct=rcfg.instruct, reranker_lora=rcfg.lora_path, prune_vocab=rcfg.prune_vocab)
+            reranker = load_stage2_reranker(rcfg.name, device=args.device, system_prompt=rcfg.system_prompt, instruct=rcfg.instruct, reranker_lora=rcfg.lora_path, prune_vocab=rcfg.prune_vocab, max_pixels=rcfg.max_pixels)
             s2_params = sum(p.numel() for p in reranker.parameters())
             for q in data.queries:
                 cids = predictions[q.query_id][:rcfg.top_c]

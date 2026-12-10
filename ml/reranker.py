@@ -370,6 +370,7 @@ def load_stage2_reranker(
     reranker_lora: str | None = None,
     label_multi_images: bool = False,
     prune_vocab: int | None = None,
+    max_pixels: int = 448 * 448,
 ):
     """Dispatch pointwise (Qwen3/InternVL3) vs listwise (LightOn-rerank-LW) Stage 2 reranker."""
     lower = model_name.lower()
@@ -377,5 +378,5 @@ def load_stage2_reranker(
         return LightOnListwiseReranker.from_pretrained(model_name, device=device, lora_path=reranker_lora)
     return Qwen3VLReranker.from_pretrained(
         model_name, device=device, system_prompt=system_prompt, instruct=instruct,
-        lora_path=reranker_lora, label_multi_images=label_multi_images, prune_vocab=prune_vocab,
+        max_pixels=max_pixels, lora_path=reranker_lora, label_multi_images=label_multi_images, prune_vocab=prune_vocab,
     )
