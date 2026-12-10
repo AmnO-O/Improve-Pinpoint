@@ -17,7 +17,7 @@ from training.train_stage1 import make_warmup_cosine_scheduler, seed_everything
 from training.train_stage1_qwen3 import LLM_LORA_TARGETS
 
 
-def apply_causal_lora(model, r: int = 16, lora_alpha: int = 32, lora_dropout: float = 0.05):
+def apply_causal_lora(model, r: int = 16, lora_alpha: int = 32, lora_dropout: float = 0.05, target_modules=None):
     """Freeze vision tower and attach PEFT LoRA adapters to LLM projection/MLP layers."""
     from peft import LoraConfig, TaskType, get_peft_model
 
@@ -29,7 +29,7 @@ def apply_causal_lora(model, r: int = 16, lora_alpha: int = 32, lora_dropout: fl
         r=r,
         lora_alpha=lora_alpha,
         lora_dropout=lora_dropout,
-        target_modules=LLM_LORA_TARGETS,
+        target_modules=list(target_modules) if target_modules is not None else LLM_LORA_TARGETS,
         bias="none",
     )
     peft_model = get_peft_model(model, lora_cfg)

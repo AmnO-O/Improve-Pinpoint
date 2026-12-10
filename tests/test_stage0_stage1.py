@@ -583,3 +583,28 @@ def test_prune_qwen_reranker_vocab_lossless_bpe_and_logits():
     new_logits = model(new_ids)[0, -1]
     new_diff = float(new_logits[new_yes] - new_logits[new_no])
     assert abs(old_diff - new_diff) < 1e-5
+
+
+def test_stage2_pointwise_bce_and_skip_top_k():
+    import random
+    from types import SimpleNamespace
+    from training.train_stage2_qwen3_lce import grad_cache_lce_step, pointwise_bce_loss, sample_lce_group
+
+    scores = torch.tensor([[2.0, -1.0, -1.5, -2.0]], requires_grad=True)
+    loss = pointwise_bce_loss(scores)
+    loss.backward()
+    assert scores.grad[0, 0] < 0 and (scores.grad[0, 1:] > 0).all()
+
+    q = SimpleNamespace(positive_ids=["pos"], reference_ids=["ref"], subset_ids=["sub1"])
+    group = sample_lce_group(q, ["fn0", "fn1", "neg2", "neg3"], ["g0", "g1"], num_negatives=2, rng=random.Random(0), skip_top_k=2)
+    assert group[0] == "pos" and "fn0" not in group and "fn1" not in group
+
+    # GradCache pointwise_bce matches direct backward
+    w_direct = torch.nn.Linear(4, 1, bias=False)
+    w_cache = torch.nn.Linear(4, 1, bias=False)
+    with torch.no_grad():
+        w_cache.weight.copy_(w_direct.weight)
+    xs = torch.randn(4, 4)
+    pointwise_bce_loss(w_direct(xs).squeeze(-1)).backward()
+    grad_cache_lce_step(lambda idx: w_cache(xs[idx]).squeeze(-1), [0, 1, 2, 3], micro_batch=2, loss_type="pointwise_bce")
+    assert torch.allclose(w_direct.weight.grad, w_cache.weight.grad, atol=1e-5)

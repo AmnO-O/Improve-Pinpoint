@@ -23,6 +23,9 @@ from training.train_stage1 import make_warmup_cosine_scheduler, seed_everything
 from training.train_stage2_lighton import apply_causal_lora
 
 
+OFFICIAL_QWEN3_LORA_TARGETS = ["q_proj", "v_proj", "k_proj", "up_proj", "down_proj", "gate_proj"]
+
+
 def lce_loss(scores: torch.Tensor) -> torch.Tensor:
     """Localized Contrastive Estimation (softmax over [pos, neg_1, ..., neg_n]) in fp32."""
     if scores.ndim == 1:
@@ -30,13 +33,30 @@ def lce_loss(scores: torch.Tensor) -> torch.Tensor:
     return -F.log_softmax(scores.float(), dim=-1)[:, 0].mean()
 
 
-def sample_lce_group(query, mined_cands: list[str], all_gallery_ids: list[str], num_negatives: int = 7, rng=None):
+def pointwise_bce_loss(scores: torch.Tensor) -> torch.Tensor:
+    """Balanced Pointwise Binary Cross-Entropy on [pos, neg_1, ..., neg_n] yes-no logits in fp32."""
+    if scores.ndim == 1:
+        scores = scores.unsqueeze(0)
+    targets = torch.zeros_like(scores, dtype=torch.float32)
+    targets[:, 0] = 1.0
+    pos_weight = torch.tensor(max(1.0, float(scores.shape[-1] - 1)), device=scores.device, dtype=torch.float32)
+    return F.binary_cross_entropy_with_logits(scores.float(), targets, pos_weight=pos_weight)
+
+
+def sample_lce_group(
+    query,
+    mined_cands: list[str],
+    all_gallery_ids: list[str],
+    num_negatives: int = 7,
+    rng=None,
+    skip_top_k: int = 0,
+):
     """Build [pos, neg_1, ..., neg_n] mixing Stage-1 top-C hard negatives with CIRR subset_ids."""
     rng = rng or random
     pos_id = query.positive_ids[0]
     ref_set = set(query.reference_ids)
 
-    mined_negs = [c for c in mined_cands if c != pos_id and c not in ref_set]
+    mined_negs = [c for c in mined_cands[skip_top_k:] if c != pos_id and c not in ref_set]
     subset_negs = [c for c in query.subset_ids if c != pos_id and c not in ref_set and c not in mined_negs]
     rng.shuffle(mined_negs)
     rng.shuffle(subset_negs)
@@ -59,15 +79,16 @@ def grad_cache_lce_step(
     micro_batch: int = 2,
     grad_scale: float = 1.0,
     no_sync_ctx_fn=None,
+    loss_type: str = "lce",
 ) -> float:
-    """Two-pass GradCache for LCE: exact n-way softmax gradient at micro_batch VRAM."""
+    """Two-pass GradCache for LCE or Pointwise BCE at micro_batch VRAM."""
     with torch.no_grad():
         s_chunks = [
             score_chunk_fn(cand_items[i:i + micro_batch]).detach().float()
             for i in range(0, len(cand_items), micro_batch)
         ]
     s_all = torch.cat(s_chunks, dim=0).requires_grad_(True)
-    loss = lce_loss(s_all)
+    loss = pointwise_bce_loss(s_all) if loss_type == "pointwise_bce" else lce_loss(s_all)
     loss.backward()
     s_grads = s_all.grad.detach() * grad_scale
 
@@ -174,6 +195,10 @@ def main():
     parser.add_argument("--steps", type=int, default=200)
     parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--lora-r", type=int, default=8)
+    parser.add_argument("--lora-alpha", type=int, default=None, help="Defaults to 2*lora_r unless specified (official: 32)")
+    parser.add_argument("--official-targets", action="store_true", help="Use official Qwen3-VL-Reranker LoRA targets without o_proj")
+    parser.add_argument("--loss-type", choices=["lce", "pointwise_bce"], default="lce")
+    parser.add_argument("--skip-top-k", type=int, default=0, help="Skip top-k Stage-1 candidates when mining negatives to avoid CIRR false negatives")
     parser.add_argument("--lr", type=float, default=1e-5)
     parser.add_argument("--eval-every", type=int, default=50)
     parser.add_argument("--eval-queries", type=int, default=200)
@@ -233,7 +258,9 @@ def main():
     base_model = AutoModelForImageTextToText.from_pretrained(
         args.model_name, torch_dtype=dtype, trust_remote_code=True
     ).to(device)
-    raw_model = apply_causal_lora(base_model, r=args.lora_r, lora_alpha=args.lora_r * 2, lora_dropout=0.05)
+    lora_alpha = args.lora_alpha if args.lora_alpha is not None else args.lora_r * 2
+    targets = OFFICIAL_QWEN3_LORA_TARGETS if args.official_targets else None
+    raw_model = apply_causal_lora(base_model, r=args.lora_r, lora_alpha=lora_alpha, lora_dropout=0.05, target_modules=targets)
     raw_model.train()
     model = DDP(raw_model, device_ids=[local_rank], find_unused_parameters=False) if world_size > 1 else raw_model
 
@@ -262,7 +289,10 @@ def main():
         step_loss = 0.0
         for accum_idx in range(local_accum):
             q = rng.choice(train_queries)
-            cand_ids = sample_lce_group(q, mined_map[q.query_id], all_gallery_ids, num_negatives=args.num_negatives, rng=rng)
+            cand_ids = sample_lce_group(
+                q, mined_map[q.query_id], all_gallery_ids,
+                num_negatives=args.num_negatives, rng=rng, skip_top_k=args.skip_top_k,
+            )
             ref_imgs = []
             for r in q.reference_ids:
                 with Image.open(full_train.gallery[r]) as im:
@@ -279,6 +309,7 @@ def main():
                 micro_batch=args.micro_batch,
                 grad_scale=1.0 / local_accum,
                 no_sync_ctx_fn=sync_fn,
+                loss_type=args.loss_type,
             )
             step_loss += loss_val / local_accum
 
@@ -289,7 +320,7 @@ def main():
         running_loss += step_loss
 
         if rank == 0 and step % 10 == 0:
-            print(f"step={step}/{args.steps} lce_loss={running_loss / 10:.4f} lr={scheduler.get_last_lr()[0]:.2e}")
+            print(f"step={step}/{args.steps} {args.loss_type}_loss={running_loss / 10:.4f} lr={scheduler.get_last_lr()[0]:.2e}")
             running_loss = 0.0
 
         if step % args.eval_every == 0 or step == args.steps:
