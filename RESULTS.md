@@ -245,7 +245,26 @@
 | `listwise_cv` *(Softmax CE)* | 0.5520 | **0.8700** | 0.9300 | 0.6844 |
 | **`logreg_cv` *(Logistic Regression 5-feat)*** | **0.5560** | 0.8680 | 0.9320 | **0.6862** |
 
-> **Takeaway**: MSE Linear Regression (`ridge_cv`) degrades ranking (`0.5180`), whereas 5-feature `LogisticRegression` (`logreg_cv`) lifts `Pruned-20k (3.98B)` by **`+1.4%` R@1** and **`+0.0101` mAP@10** over `alpha = 0.3` — surpassing even the unpruned `4.26B` baseline (`R@1 = 0.5500`, `mAP@10 = 0.6827`).
+> **Takeaway**: MSE Linear Regression (`ridge_cv`) degrades ranking (`0.5180`), whereas 5-feature `LogisticRegression` (`logreg_cv`) lifts `Pruned-20k (3.98B)` by **`+1.4%` R@1** and **`+0.0101` mAP@10** over `alpha = 0.3`. However, paired bootstrap (`10,000` resamples) shows `logreg_cv (0.5560)` vs. simple convex `α = 0.5` (`0.5540`) is `+0.0020` (`95% CI [-0.0180, +0.0220]`, `p = 0.4582`, noise).
+
+### Phase 5c: Stage 2 Pointwise BCE + Official LoRA (`r=32, α=32, skip-top-k=3`) vs. Zero-Shot
+
+- **Kernel**: `amnpham/improve-pinpoint-stage-2-pointwise` (`2x T4 GPU` DDP, `pointwise_bce`, `1 pos + 3` hard negs skipping Top-3, `200` steps, `lr=1e-5`, `r=32`, `lora_alpha=32`, 6 official linear targets without `o_proj`).
+- **CIRR-dev (`200`q)**: `step=0 (Zero-shot) Hit@1 = 0.4200, Hit@5 = 0.6150, Hit@10 = 0.7300, mAP@10 = 0.4999` $\rightarrow$ `step=100 Hit@1 = 0.3950, Hit@5 = 0.6350, Hit@10 = 0.7450, mAP@10 = 0.4987` $\rightarrow$ `step=200 Hit@1 = 0.4000, Hit@5 = 0.6350, Hit@10 = 0.7450, mAP@10 = 0.5002`. Confirms zero-shot `Pruned-25k` (`3,995,152,384` total params = **`3.995B <= 4.000B`**) remains stronger at `Hit@1` than hard-label CIRR fine-tuning.
+
+### Phase 5d: `Pruned-25k` Ablations (`<Instruct>`, `max_pixels`, `top-c=50`, `α` Sweep & RRF on `500`q `CIRR val`)
+
+| Configuration (`< 4B`, `α=0.5/0.6`) | `top-c` | R@1 | R@5 | R@10 | R@25 | mAP@10 | Neg R@1 *(58q)* | Speed |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `default_448` (`p20k`, `α=0.5`) | 20 | **0.5540** | 0.8680 | 0.9220 | 0.9680 | **0.6873** | **0.3793** | **2.15 s/q** |
+| `default_448` (`p25k`, `α=0.5`) | 20 | 0.5500 | 0.8720 | 0.9280 | 0.9680 | 0.6847 | — | **2.26 s/q** |
+| `strict_448` (`p25k`, `bs=4`, `α=0.5`) | 20 | 0.5420 | 0.8720 | 0.9260 | 0.9680 | 0.6783 | 0.3793 | 2.54 s/q |
+| `strict_560` (`p25k`, `bs=4`, `α=0.5`) | 20 | 0.5440 | **0.8760** | 0.9320 | 0.9680 | 0.6802 | 0.3621 | 3.14 s/q |
+| **`default_448` (`p25k`, `bs=4`, `α=0.6`)** | **50** | 0.5520 | 0.8720 | **0.9400** | **0.9740** | 0.6855 | 0.3966 | 5.45 s/q |
+| `top-c=50` + `logreg(z1,z2,top10,top20)` | 50 | 0.5520 | 0.8720 | 0.9380 | 0.9740 | 0.6857 | — | 5.45 s/q |
+| `top-c=50` + `RRF (k=1..60)` | 50 | 0.5440–0.5480 | 0.8660–0.8780 | 0.9240–0.9340 | 0.9740 | 0.6747–0.6796 | — | 5.45 s/q |
+
+> **Takeaway**: (1) `strict_instruct` hurts `R@1` (`-0.008`), and `560×560` exceeds `2.5 s/q` (`3.14 s/q`); keep `DEFAULT_INSTRUCT` + `448×448`. (2) Expanding to `top-c = 50` at `α = 0.6` lifts `R@10` to **`0.9400` (`+1.2%`)** and `R@25` to **`0.9740` (`+0.6%`)** at `5.45 s/q`. (3) Simple convex z-score fusion (`α = 0.5–0.6` on CIRR) beats all `RRF (k=1..60)` variants and matches `logreg` without extra parameters.
 
 ---
 
@@ -274,4 +293,4 @@
 4. **Score Fusion (`α = 0.3`, `zscore(s1) + zscore(logit(p))`)** consistently outperformed pure Stage 2 (`α = 0.0`) across all tested rerankers and datasets.
 5. **Stage 2 LoRA fine-tuning on CIRR**: improved in-domain CIRR (`LightOn`: `+10%` 4-way Top-1; `Qwen3-Reranker` LCE: `+1%` Hit@5/Hit@10, `+0.0031` mAP@10) but had limited/negative transfer to PinPoint `P@1` due to CIRR's single-image, single-target false-negative distribution.
 6. **Lossless BPE Vocab Pruning (`--prune-vocab 20000`)**: cutting `embed_tokens`/`lm_head` to `20k` BPE + special + `yes`/`no` tokens trims `270.15M` params (`4.26B -> 3.98B < 4.00B`) while preserving all 28/28 LLM layers and achieving near-identical zero-shot CIRR `val` accuracy (`R@5 = 0.8680` unchanged, `R@1 = 0.5420` vs `0.5500`).
-7. **5-Feature Logistic Regression Fusion (`logreg_cv`)**: adding Stage-1 reciprocal rank `1/(rank_s1 + 1)` and raw `s1`/`s2_logit` confidence signals to `z1`/`z2` outperforms fixed `α = 0.3` by `+1.4%` R@1 (`0.5420 -> 0.5560`) and `+0.0101` mAP@10 (`0.6761 -> 0.6862`) on 5-fold CV.
+7. **Simple Convex Z-Score Fusion (`α * z(s1) + (1 - α) * z(s2)`) Beats RRF & Extra Features**: on 500q `top-c = 50`, `α = 0.6` (`0.5520` R@1, `0.9400` R@10, `0.6855` mAP@10) outperforms every `RRF (k=1..60)` variant (`0.5440–0.5480` R@1, `0.6747–0.6796` mAP@10) and matches `logreg` (`p = 0.4582`). Optimal `α` shifts by query type (`0.5–0.6` on CIRR; `0.3` on PinPoint `1_image`; `0.0` on PinPoint `2_images`).
