@@ -220,6 +220,7 @@ def main():
     parser.add_argument("--loss-type", choices=["lce", "pointwise_bce"], default="lce")
     parser.add_argument("--skip-top-k", type=int, default=0, help="Skip top-k Stage-1 candidates when mining negatives to avoid CIRR false negatives")
     parser.add_argument("--teacher-scores", default=None, help="Optional cirr_teacher8b_scores.pt for soft KL+MarginMSE distillation")
+    parser.add_argument("--distill-top-k", type=int, default=8, help="Max candidates per query during distillation (0 = all)")
     parser.add_argument("--distill-temp", type=float, default=2.0)
     parser.add_argument("--distill-mse-weight", type=float, default=0.1)
     parser.add_argument("--lr", type=float, default=1e-5)
@@ -270,6 +271,8 @@ def main():
         t_payload = torch.load(args.teacher_scores, map_location="cpu", weights_only=True)
         teacher_logits, teacher_cands = t_payload["logits"], t_payload["cands"]
         train_queries = [q for q in train_queries if q.query_id in teacher_logits]
+        if not train_queries:
+            raise ValueError(f"No overlapping train queries found in {args.teacher_scores}")
         if rank == 0:
             print(f"Distillation enabled from {args.teacher_scores}: {len(train_queries)} train queries")
 
@@ -321,7 +324,14 @@ def main():
             q = rng.choice(train_queries)
             if teacher_logits is not None:
                 cand_ids = teacher_cands[q.query_id]
-                t_scores = torch.tensor(teacher_logits[q.query_id], dtype=torch.float32)
+                raw_t = teacher_logits[q.query_id]
+                if not cand_ids or len(cand_ids) != len(raw_t):
+                    raise ValueError(f"Invalid teacher scores for query {q.query_id}: {len(cand_ids)} cands vs {len(raw_t)} scores")
+                if args.distill_top_k > 0 and len(cand_ids) > args.distill_top_k:
+                    order = sorted(range(len(raw_t)), key=lambda i: -raw_t[i])[:args.distill_top_k]
+                    cand_ids = [cand_ids[i] for i in order]
+                    raw_t = [raw_t[i] for i in order]
+                t_scores = torch.tensor(raw_t, dtype=torch.float32)
             else:
                 cand_ids = sample_lce_group(
                     q, mined_map[q.query_id], all_gallery_ids,

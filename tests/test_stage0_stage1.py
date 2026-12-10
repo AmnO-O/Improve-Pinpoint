@@ -616,3 +616,7 @@ def test_stage2_pointwise_bce_and_skip_top_k():
     distill_loss(w_direct(xs).squeeze(-1), t_scores).backward()
     grad_cache_lce_step(lambda idx: w_cache(xs[idx]).squeeze(-1), [0, 1, 2, 3], micro_batch=2, teacher_scores=t_scores)
     assert torch.allclose(w_direct.weight.grad, w_cache.weight.grad, atol=1e-5)
+
+    import pytest
+    with pytest.raises(ValueError, match="load_in_4bit"):
+        Qwen3VLReranker.from_pretrained("dummy", device="cpu", load_in_4bit=True)

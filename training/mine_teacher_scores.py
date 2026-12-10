@@ -11,7 +11,7 @@ from training.evaluate import evaluate_predictions
 
 
 def _teacher_worker(rank: int, world_size: int, args, queries: list, gallery: dict, mined_map: dict, out_dir: str):
-    device = f"cuda:{rank}"
+    device = f"cuda:{rank}" if torch.cuda.is_available() else "cpu"
     reranker = load_stage2_reranker(
         args.teacher_model, device=device, system_prompt=DEFAULT_SYSTEM_PROMPT, instruct=DEFAULT_INSTRUCT,
         max_pixels=args.max_pixels, load_in_4bit=args.load_in_4bit,
@@ -64,6 +64,8 @@ def main():
     num_gpus = torch.cuda.device_count()
     logits_map, cands_map = {}, {}
     if num_gpus > 1:
+        from huggingface_hub import snapshot_download
+        snapshot_download(args.teacher_model)
         import torch.multiprocessing as mp
         mp.spawn(_teacher_worker, args=(num_gpus, args, all_qs, full_train.gallery, mined_map, str(out_dir)), nprocs=num_gpus, join=True)
         for r in range(num_gpus):

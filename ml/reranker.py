@@ -53,6 +53,8 @@ class Qwen3VLReranker(nn.Module):
         from transformers import AutoModelForImageTextToText, AutoProcessor
 
         target_device = torch.device(device)
+        if load_in_4bit and (lora_path or prune_vocab or target_device.type != "cuda"):
+            raise ValueError("load_in_4bit requires CUDA and cannot be combined with lora_path or prune_vocab")
         dtype = torch.float16 if target_device.type == "cuda" else torch.float32
         try:
             processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True, max_pixels=max_pixels)
@@ -198,6 +200,8 @@ class LightOnListwiseReranker(nn.Module):
         from transformers import AutoModelForImageTextToText, AutoProcessor
 
         target_device = torch.device(device)
+        if load_in_4bit and (lora_path or prune_vocab or target_device.type != "cuda"):
+            raise ValueError("load_in_4bit requires CUDA and cannot be combined with lora_path or prune_vocab")
         dtype = torch.float16 if target_device.type == "cuda" else torch.float32
         try:
             processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True, max_pixels=max_pixels)
