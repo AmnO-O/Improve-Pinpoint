@@ -620,3 +620,8 @@ def test_stage2_pointwise_bce_and_skip_top_k():
     import pytest
     with pytest.raises(ValueError, match="load_in_4bit"):
         Qwen3VLReranker.from_pretrained("dummy", device="cpu", load_in_4bit=True)
+
+    from training.train_stage1_qwen3 import sample_mined_batch_targets
+    qs = [SimpleNamespace(query_id="q1", positive_ids=["p1"], reference_ids=["r1"], subset_ids=["s1"])]
+    tids = sample_mined_batch_targets(qs, 2, random.Random(0), mined_map={"q1": ["fn0", "fn1", "fn2", "hn3", "hn4"]}, skip_top_k=3)
+    assert tids[0] == "p1" and "fn0" not in tids and "fn2" not in tids and ("hn3" in tids or "hn4" in tids)

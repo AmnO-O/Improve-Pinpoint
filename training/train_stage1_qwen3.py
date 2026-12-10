@@ -12,7 +12,7 @@ from torch.nn import functional as F
 
 from ml.config import Qwen3ModelConfig
 from ml.retriever import VectorSearch, last_token_pool
-from training.datasets.cirr import load_cirr
+from training.datasets.cirr import load_cirr, split_cirr_train_dev
 from training.datasets.pinpoint import load_pinpoint
 from training.evaluate import evaluate_predictions
 from training.train_stage1 import (
@@ -24,9 +24,10 @@ from training.train_stage1 import (
 
 
 LLM_LORA_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+OFFICIAL_QWEN3_LORA_TARGETS = ["q_proj", "v_proj", "k_proj", "up_proj", "down_proj", "gate_proj"]
 
 
-def apply_qwen3_lora(model, r: int = 16, lora_alpha: int = 32, lora_dropout: float = 0.05):
+def apply_qwen3_lora(model, r: int = 16, lora_alpha: int = 32, lora_dropout: float = 0.05, target_modules=None):
     """Freeze vision tower and attach PEFT LoRA adapters only to LLM projection/MLP layers."""
     from peft import LoraConfig, TaskType, get_peft_model
 
@@ -38,7 +39,7 @@ def apply_qwen3_lora(model, r: int = 16, lora_alpha: int = 32, lora_dropout: flo
         r=r,
         lora_alpha=lora_alpha,
         lora_dropout=lora_dropout,
-        target_modules=LLM_LORA_TARGETS,
+        target_modules=list(target_modules) if target_modules is not None else LLM_LORA_TARGETS,
         bias="none",
     )
     peft_model = get_peft_model(model, lora_cfg)
@@ -160,9 +161,33 @@ def evaluate_pinpoint_dev(model, processor, dev_data, device, embed_dim=2048, ba
     return evaluate_predictions(preds, dev_data.queries, ks=(1, 5, 10, 25, 50))
 
 
+def sample_mined_batch_targets(batch, hard_negatives: int, rng, mined_map=None, skip_top_k: int = 3):
+    """Sample positive targets plus Stage-1-mined hard negatives (falling back to CIRR subset_ids)."""
+    if not mined_map:
+        return sample_batch_targets(batch, hard_negatives, rng)
+    target_ids, seen = [], set()
+    for q in batch:
+        for pid in q.positive_ids:
+            if pid not in seen:
+                seen.add(pid)
+                target_ids.append(pid)
+        cands = [c for c in mined_map.get(q.query_id, [])[skip_top_k:] if c not in q.positive_ids and c not in q.reference_ids]
+        sub_negs = [c for c in getattr(q, "subset_ids", ()) if c not in q.positive_ids and c not in q.reference_ids and c not in cands]
+        rng.shuffle(cands)
+        pool = cands + sub_negs
+        for neg in pool[:hard_negatives]:
+            if neg not in seen:
+                seen.add(neg)
+                target_ids.append(neg)
+    return target_ids
+
+
 def main():
     parser = argparse.ArgumentParser(description="Train Qwen3-VL-Embedding-2B with PEFT LoRA on CIRR")
     parser.add_argument("--cirr-root", required=True)
+    parser.add_argument("--mined-cache", default=None, help="Optional cirr_stage1_mined.pt for hard negatives")
+    parser.add_argument("--skip-top-k", type=int, default=3, help="Skip top-k mined candidates to reduce CIRR false negatives")
+    parser.add_argument("--dev-size", type=int, default=500, help="CIRR-dev split size for checkpointing when PinPoint dev is omitted")
     parser.add_argument("--pinpoint-dev-parquet", default=None)
     parser.add_argument("--pinpoint-dev-images", default="data/pinpoint_images")
     parser.add_argument("--pinpoint-dev-max-queries", type=int, default=200)
@@ -171,6 +196,9 @@ def main():
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--micro-batch", type=int, default=2)
     parser.add_argument("--hard-negatives", type=int, default=4)
+    parser.add_argument("--lora-r", type=int, default=16)
+    parser.add_argument("--lora-alpha", type=int, default=32)
+    parser.add_argument("--official-targets", action="store_true", help="Use official 6 targets without o_proj")
     parser.add_argument("--lr", type=float, default=2e-5)
     parser.add_argument("--warmup-ratio", type=float, default=0.10)
     parser.add_argument("--temperature", type=float, default=0.07)
@@ -197,13 +225,18 @@ def main():
     if hasattr(processor, "tokenizer"):
         processor.tokenizer.padding_side = "left"
     base_model = AutoModel.from_pretrained(qcfg.name, torch_dtype=dtype, trust_remote_code=True).to(device)
-    model = apply_qwen3_lora(base_model, r=16, lora_alpha=32, lora_dropout=0.05)
+    targets = OFFICIAL_QWEN3_LORA_TARGETS if args.official_targets else None
+    model = apply_qwen3_lora(base_model, r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=0.05, target_modules=targets)
 
-    train_data = load_cirr(args.cirr_root, split="train")
+    full_train = load_cirr(args.cirr_root, split="train")
+    train_data, cirr_dev = split_cirr_train_dev(full_train, dev_size=args.dev_size, seed=args.seed) if args.dev_size > 0 else (full_train, None)
+    mined_map = torch.load(args.mined_cache, map_location="cpu", weights_only=True) if args.mined_cache else None
     dev_data = None
     if rank == 0 and args.pinpoint_dev_parquet:
         from training.benchmark_stage1_pinpoint import prepare_pinpoint_subset
         dev_data = prepare_pinpoint_subset(Path(args.pinpoint_dev_parquet), Path(args.pinpoint_dev_images), max_queries=args.pinpoint_dev_max_queries, seed=args.seed)
+    elif rank == 0 and cirr_dev is not None:
+        dev_data = cirr_dev
 
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(params, lr=args.lr, weight_decay=0.01)
@@ -239,7 +272,7 @@ def main():
         model.train()
         rng = random.Random(args.seed + step * 100 + rank)
         batch = rng.sample(train_data.queries, min(args.batch_size, len(train_data.queries)))
-        target_ids = sample_batch_targets(batch, args.hard_negatives, rng)
+        target_ids = sample_mined_batch_targets(batch, args.hard_negatives, rng, mined_map=mined_map, skip_top_k=args.skip_top_k)
         pos_mask = torch.tensor([[i in q.positive_ids for i in target_ids] for q in batch], dtype=torch.bool)
 
         optimizer.zero_grad(set_to_none=True)
@@ -250,9 +283,13 @@ def main():
 
         if rank == 0:
             rec = {"step": step + 1, "loss": loss_val, "lr": float(scheduler.get_last_lr()[0])}
+            if (step + 1) % 25 == 0:
+                print(f"step={step + 1}/{args.steps} loss={loss_val:.4f} lr={rec['lr']:.2e}", flush=True)
             if dev_data is not None and (step + 1) % args.eval_every == 0:
                 m = evaluate_pinpoint_dev(model, processor, dev_data, device, qcfg.embed_dim, qcfg=qcfg)
-                rec["pinpoint_mAP@10"] = m["mAP@10"]
+                rec["dev_mAP@10"] = m["mAP@10"]
+                rec["dev_R@1"] = m["Recall@1"]
+                print(f"[eval step={step + 1}] dev R@1={m['Recall@1']:.4f} mAP@10={m['mAP@10']:.4f}", flush=True)
                 if m["mAP@10"] > best_map10:
                     best_map10 = m["mAP@10"]
                     model.save_pretrained(out_dir / "best_adapter")
