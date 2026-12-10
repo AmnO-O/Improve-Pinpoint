@@ -48,6 +48,7 @@ class Qwen3VLReranker(nn.Module):
         lora_path: str | None = None,
         label_multi_images: bool = False,
         prune_vocab: int | None = None,
+        load_in_4bit: bool = False,
     ):
         from transformers import AutoModelForImageTextToText, AutoProcessor
 
@@ -60,9 +61,21 @@ class Qwen3VLReranker(nn.Module):
         tokenizer = getattr(processor, "tokenizer", processor)
         tokenizer.padding_side = "left"
 
-        model = AutoModelForImageTextToText.from_pretrained(
-            model_name, torch_dtype=dtype, trust_remote_code=True
-        ).to(target_device)
+        if load_in_4bit:
+            from transformers import BitsAndBytesConfig
+            qcfg = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_compute_dtype=torch.float16,
+                bnb_4bit_use_double_quant=True,
+            )
+            model = AutoModelForImageTextToText.from_pretrained(
+                model_name, quantization_config=qcfg, device_map={"": str(target_device)}, trust_remote_code=True
+            )
+        else:
+            model = AutoModelForImageTextToText.from_pretrained(
+                model_name, torch_dtype=dtype, trust_remote_code=True
+            ).to(target_device)
         if lora_path:
             from peft import PeftModel
             model = PeftModel.from_pretrained(model, lora_path).merge_and_unload()
@@ -95,8 +108,15 @@ class Qwen3VLReranker(nn.Module):
         ]
 
     @torch.inference_mode()
-    def score_candidates(self, ref_paths, instruction_text: str, candidate_paths, batch_size: int = 4) -> list[float]:
-        """Return relevance probabilities in (0, 1) for each candidate image path."""
+    def score_candidates(
+        self,
+        ref_paths,
+        instruction_text: str,
+        candidate_paths,
+        batch_size: int = 4,
+        return_logits: bool = False,
+    ) -> list[float]:
+        """Return relevance probabilities in (0, 1) (or raw yes-no logits) for each candidate image path."""
         self.eval()
         ref_imgs = []
         for p in ref_paths:
@@ -131,8 +151,8 @@ class Qwen3VLReranker(nn.Module):
             # With left-padding, the final position [-1] is the next-token prediction logit.
             last_logits = outputs.logits[:, -1, :].float()
             diff = last_logits[:, self.yes_token_id] - last_logits[:, self.no_token_id]
-            probs = torch.sigmoid(diff)
-            scores.extend(probs.cpu().tolist())
+            vals = diff if return_logits else torch.sigmoid(diff)
+            scores.extend(vals.cpu().tolist())
 
         return scores
 
@@ -371,6 +391,7 @@ def load_stage2_reranker(
     label_multi_images: bool = False,
     prune_vocab: int | None = None,
     max_pixels: int = 448 * 448,
+    load_in_4bit: bool = False,
 ):
     """Dispatch pointwise (Qwen3/InternVL3) vs listwise (LightOn-rerank-LW) Stage 2 reranker."""
     lower = model_name.lower()
@@ -378,5 +399,6 @@ def load_stage2_reranker(
         return LightOnListwiseReranker.from_pretrained(model_name, device=device, lora_path=reranker_lora)
     return Qwen3VLReranker.from_pretrained(
         model_name, device=device, system_prompt=system_prompt, instruct=instruct,
-        max_pixels=max_pixels, lora_path=reranker_lora, label_multi_images=label_multi_images, prune_vocab=prune_vocab,
+        max_pixels=max_pixels, lora_path=reranker_lora, label_multi_images=label_multi_images,
+        prune_vocab=prune_vocab, load_in_4bit=load_in_4bit,
     )

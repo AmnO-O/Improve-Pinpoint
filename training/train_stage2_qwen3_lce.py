@@ -43,6 +43,20 @@ def pointwise_bce_loss(scores: torch.Tensor) -> torch.Tensor:
     return F.binary_cross_entropy_with_logits(scores.float(), targets, pos_weight=pos_weight)
 
 
+def distill_loss(
+    student_scores: torch.Tensor,
+    teacher_scores: torch.Tensor,
+    temp: float = 2.0,
+    mse_weight: float = 0.1,
+) -> torch.Tensor:
+    """KL listwise soft-distribution distillation + centered MarginMSE in fp32."""
+    s = student_scores.float().view(1, -1)
+    t = teacher_scores.float().view(1, -1)
+    kl = F.kl_div(F.log_softmax(s / temp, dim=-1), F.softmax(t / temp, dim=-1), reduction="batchmean") * (temp * temp)
+    mse = F.mse_loss(s - s.mean(), t - t.mean())
+    return kl + mse_weight * mse
+
+
 def sample_lce_group(
     query,
     mined_cands: list[str],
@@ -80,15 +94,21 @@ def grad_cache_lce_step(
     grad_scale: float = 1.0,
     no_sync_ctx_fn=None,
     loss_type: str = "lce",
+    teacher_scores: torch.Tensor | None = None,
+    distill_temp: float = 2.0,
+    distill_mse_weight: float = 0.1,
 ) -> float:
-    """Two-pass GradCache for LCE or Pointwise BCE at micro_batch VRAM."""
+    """Two-pass GradCache for LCE, Pointwise BCE, or Teacher Distillation at micro_batch VRAM."""
     with torch.no_grad():
         s_chunks = [
             score_chunk_fn(cand_items[i:i + micro_batch]).detach().float()
             for i in range(0, len(cand_items), micro_batch)
         ]
     s_all = torch.cat(s_chunks, dim=0).requires_grad_(True)
-    loss = pointwise_bce_loss(s_all) if loss_type == "pointwise_bce" else lce_loss(s_all)
+    if teacher_scores is not None:
+        loss = distill_loss(s_all, teacher_scores.to(s_all.device), temp=distill_temp, mse_weight=distill_mse_weight)
+    else:
+        loss = pointwise_bce_loss(s_all) if loss_type == "pointwise_bce" else lce_loss(s_all)
     loss.backward()
     s_grads = s_all.grad.detach() * grad_scale
 
@@ -199,6 +219,9 @@ def main():
     parser.add_argument("--official-targets", action="store_true", help="Use official Qwen3-VL-Reranker LoRA targets without o_proj")
     parser.add_argument("--loss-type", choices=["lce", "pointwise_bce"], default="lce")
     parser.add_argument("--skip-top-k", type=int, default=0, help="Skip top-k Stage-1 candidates when mining negatives to avoid CIRR false negatives")
+    parser.add_argument("--teacher-scores", default=None, help="Optional cirr_teacher8b_scores.pt for soft KL+MarginMSE distillation")
+    parser.add_argument("--distill-temp", type=float, default=2.0)
+    parser.add_argument("--distill-mse-weight", type=float, default=0.1)
     parser.add_argument("--lr", type=float, default=1e-5)
     parser.add_argument("--eval-every", type=int, default=50)
     parser.add_argument("--eval-queries", type=int, default=200)
@@ -242,6 +265,13 @@ def main():
     if world_size > 1:
         dist.barrier()
     mined_map = torch.load(mined_path, map_location="cpu", weights_only=True)
+    teacher_logits, teacher_cands = None, None
+    if args.teacher_scores:
+        t_payload = torch.load(args.teacher_scores, map_location="cpu", weights_only=True)
+        teacher_logits, teacher_cands = t_payload["logits"], t_payload["cands"]
+        train_queries = [q for q in train_queries if q.query_id in teacher_logits]
+        if rank == 0:
+            print(f"Distillation enabled from {args.teacher_scores}: {len(train_queries)} train queries")
 
     from transformers import AutoModelForImageTextToText, AutoProcessor
 
@@ -289,10 +319,15 @@ def main():
         step_loss = 0.0
         for accum_idx in range(local_accum):
             q = rng.choice(train_queries)
-            cand_ids = sample_lce_group(
-                q, mined_map[q.query_id], all_gallery_ids,
-                num_negatives=args.num_negatives, rng=rng, skip_top_k=args.skip_top_k,
-            )
+            if teacher_logits is not None:
+                cand_ids = teacher_cands[q.query_id]
+                t_scores = torch.tensor(teacher_logits[q.query_id], dtype=torch.float32)
+            else:
+                cand_ids = sample_lce_group(
+                    q, mined_map[q.query_id], all_gallery_ids,
+                    num_negatives=args.num_negatives, rng=rng, skip_top_k=args.skip_top_k,
+                )
+                t_scores = None
             ref_imgs = []
             for r in q.reference_ids:
                 with Image.open(full_train.gallery[r]) as im:
@@ -310,6 +345,9 @@ def main():
                 grad_scale=1.0 / local_accum,
                 no_sync_ctx_fn=sync_fn,
                 loss_type=args.loss_type,
+                teacher_scores=t_scores,
+                distill_temp=args.distill_temp,
+                distill_mse_weight=args.distill_mse_weight,
             )
             step_loss += loss_val / local_accum
 
