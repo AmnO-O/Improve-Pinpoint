@@ -57,6 +57,68 @@ def distill_loss(
     return kl + mse_weight * mse
 
 
+def rerank_combo_loss(
+    s: torch.Tensor,
+    s0: torch.Tensor,
+    pos_weight: float = 3.0,
+    tau: float = 2.0,
+    delta: float = 1.0,
+    lam_kl: float = 0.5,
+    lam_pair: float = 0.5,
+) -> torch.Tensor:
+    """Three-term loss: weighted BCE + gated KL anchor to base s0 (only when s0 top-1 is pos) + top-2 hard-neg hinge."""
+    s = s.float().view(-1)
+    s0 = s0.float().view(-1).to(s.device)
+    y = torch.zeros_like(s)
+    y[0] = 1.0
+    w = torch.ones_like(s)
+    w[0] = pos_weight
+    l_bce = (F.binary_cross_entropy_with_logits(s, y, reduction="none") * w).sum() / w.sum()
+    base_ok = (s0.argmax() == 0).float()
+    l_kl = base_ok * (tau ** 2) * F.kl_div(
+        F.log_softmax(s / tau, dim=-1), F.softmax(s0 / tau, dim=-1), reduction="sum"
+    )
+    negs = s[1:]
+    hard = negs.topk(min(2, negs.numel())).values.mean()
+    l_pair = F.relu(delta - (s[0] - hard))
+    return l_bce + lam_kl * l_kl + lam_pair * l_pair
+
+
+def sample_clean_cirr_group(
+    query,
+    mined_cands: list[str],
+    all_gallery_ids: list[str],
+    num_negatives: int = 5,
+    rng=None,
+    skip_top_k: int = 10,
+):
+    """Build [pos, up to 3 CIRR img_set negatives, reference_image, 1 Stage-1 hard[skip_top_k:] or random]."""
+    rng = rng or random
+    pos_id = query.positive_ids[0]
+    ref_ids = [r for r in query.reference_ids if r != pos_id]
+    ref_set = set(ref_ids)
+
+    subset_negs = [c for c in query.subset_ids if c != pos_id and c not in ref_set]
+    rng.shuffle(subset_negs)
+    negs = subset_negs[:min(3, num_negatives)]
+    if ref_ids and len(negs) < num_negatives:
+        negs.append(ref_ids[0])
+
+    mined_negs = [c for c in mined_cands[skip_top_k:] if c != pos_id and c not in ref_set and c not in negs]
+    rng.shuffle(mined_negs)
+    for c in mined_negs:
+        if len(negs) >= num_negatives:
+            break
+        negs.append(c)
+
+    if len(negs) < num_negatives:
+        avail = [c for c in all_gallery_ids if c != pos_id and c not in ref_set and c not in negs]
+        need = min(num_negatives - len(negs), len(avail))
+        if need > 0:
+            negs.extend(rng.sample(avail, need))
+    return [pos_id] + negs[:num_negatives]
+
+
 def sample_lce_group(
     query,
     mined_cands: list[str],
@@ -101,8 +163,9 @@ def grad_cache_lce_step(
     distill_temp: float = 2.0,
     distill_mse_weight: float = 0.1,
     grad_scaler=None,
+    base_scores: torch.Tensor | None = None,
 ) -> float:
-    """Two-pass GradCache for LCE, Pointwise BCE, or Teacher Distillation at micro_batch VRAM."""
+    """Two-pass GradCache for LCE, Pointwise BCE, Combo, or Teacher Distillation at micro_batch VRAM."""
     with torch.no_grad():
         s_chunks = [
             score_chunk_fn(cand_items[i:i + micro_batch]).detach().float()
@@ -111,6 +174,9 @@ def grad_cache_lce_step(
     s_all = torch.cat(s_chunks, dim=0).requires_grad_(True)
     if teacher_scores is not None:
         loss = distill_loss(s_all, teacher_scores.to(s_all.device), temp=distill_temp, mse_weight=distill_mse_weight)
+    elif loss_type == "combo":
+        assert base_scores is not None, "base_scores (s0) required for loss_type='combo'"
+        loss = rerank_combo_loss(s_all, base_scores)
     else:
         loss = pointwise_bce_loss(s_all) if loss_type == "pointwise_bce" else lce_loss(s_all)
     if not torch.isfinite(loss):
@@ -226,7 +292,8 @@ def main():
     parser.add_argument("--lora-r", type=int, default=8)
     parser.add_argument("--lora-alpha", type=int, default=None, help="Defaults to 2*lora_r unless specified (official: 32)")
     parser.add_argument("--official-targets", action="store_true", help="Use official Qwen3-VL-Reranker LoRA targets without o_proj")
-    parser.add_argument("--loss-type", choices=["lce", "pointwise_bce"], default="lce")
+    parser.add_argument("--loss-type", choices=["lce", "pointwise_bce", "combo"], default="lce")
+    parser.add_argument("--clean-cirr-group", action="store_true", help="Sample [pos, 3 img_set, ref_img, 1 hard/random] across all CIRR train queries")
     parser.add_argument("--skip-top-k", type=int, default=0, help="Skip top-k Stage-1 candidates when mining negatives to avoid CIRR false negatives")
     parser.add_argument("--teacher-scores", default=None, help="Optional cirr_teacher8b_scores.pt for soft KL+MarginMSE distillation")
     parser.add_argument("--distill-top-k", type=int, default=8, help="Max candidates per query during distillation (0 = all)")
@@ -342,6 +409,12 @@ def main():
                     cand_ids = [cand_ids[i] for i in order]
                     raw_t = [raw_t[i] for i in order]
                 t_scores = torch.tensor(raw_t, dtype=torch.float32)
+            elif args.clean_cirr_group:
+                cand_ids = sample_clean_cirr_group(
+                    q, mined_map.get(q.query_id, []), all_gallery_ids,
+                    num_negatives=args.num_negatives, rng=rng, skip_top_k=args.skip_top_k,
+                )
+                t_scores = None
             else:
                 cand_ids = sample_lce_group(
                     q, mined_map[q.query_id], all_gallery_ids,
@@ -357,6 +430,15 @@ def main():
             prompt_text = processor.apply_chat_template(conv, tokenize=False, add_generation_prompt=True)
             cand_paths = [full_train.gallery[c] for c in cand_ids]
 
+            s0_scores = None
+            if args.loss_type == "combo":
+                with torch.no_grad(), raw_model.disable_adapter():
+                    s0_chunks = [
+                        _score_pair_chunk(raw_model, processor, yes_id, no_id, prompt_text, ref_imgs, cand_paths[i:i + args.micro_batch], device).detach().float()
+                        for i in range(0, len(cand_paths), args.micro_batch)
+                    ]
+                s0_scores = torch.cat(s0_chunks, dim=0)
+
             is_last_accum = accum_idx == local_accum - 1
             sync_fn = (lambda is_last_chunk: nullcontext() if (world_size == 1 or (is_last_accum and is_last_chunk)) else model.no_sync())
             loss_val = grad_cache_lce_step(
@@ -370,6 +452,7 @@ def main():
                 distill_temp=args.distill_temp,
                 distill_mse_weight=args.distill_mse_weight,
                 grad_scaler=scaler,
+                base_scores=s0_scores,
             )
             step_loss += loss_val / local_accum
 

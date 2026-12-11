@@ -612,12 +612,23 @@ def test_stage2_pointwise_bce_and_skip_top_k():
     assert torch.allclose(w_direct.weight.grad, w_cache.weight.grad, atol=1e-5)
 
     # GradCache teacher distillation matches direct backward
-    from training.train_stage2_qwen3_lce import distill_loss
+    from training.train_stage2_qwen3_lce import distill_loss, rerank_combo_loss, sample_clean_cirr_group
     w_direct.zero_grad(); w_cache.zero_grad()
     t_scores = torch.tensor([3.0, 1.0, -1.0, -2.0])
     distill_loss(w_direct(xs).squeeze(-1), t_scores).backward()
     grad_cache_lce_step(lambda idx: w_cache(xs[idx]).squeeze(-1), [0, 1, 2, 3], micro_batch=2, teacher_scores=t_scores)
     assert torch.allclose(w_direct.weight.grad, w_cache.weight.grad, atol=1e-5)
+
+    # Combo loss (BCE + gated KL + top-2 hinge) GradCache equivalence & clean CIRR group sampling
+    w_direct.zero_grad(); w_cache.zero_grad()
+    s0_ok = torch.tensor([2.5, 0.5, -1.0, -2.0])
+    rerank_combo_loss(w_direct(xs).squeeze(-1), s0_ok).backward()
+    grad_cache_lce_step(lambda idx: w_cache(xs[idx]).squeeze(-1), [0, 1, 2, 3], micro_batch=2, loss_type="combo", base_scores=s0_ok)
+    assert torch.allclose(w_direct.weight.grad, w_cache.weight.grad, atol=1e-5)
+
+    q_cirr = SimpleNamespace(positive_ids=["pos"], reference_ids=["ref"], subset_ids=["s1", "s2", "s3", "s4"])
+    cg = sample_clean_cirr_group(q_cirr, [], ["g0", "g1", "g2"], num_negatives=5, rng=random.Random(0))
+    assert len(cg) == 6 and cg[0] == "pos" and "ref" in cg[1:] and sum(1 for x in cg[1:] if x in {"s1", "s2", "s3", "s4"}) == 3
 
     import pytest
     with pytest.raises(ValueError, match="load_in_4bit"):
