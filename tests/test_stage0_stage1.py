@@ -598,6 +598,8 @@ def test_stage2_pointwise_bce_and_skip_top_k():
     q = SimpleNamespace(positive_ids=["pos"], reference_ids=["ref"], subset_ids=["sub1"])
     group = sample_lce_group(q, ["fn0", "fn1", "neg2", "neg3"], ["g0", "g1"], num_negatives=2, rng=random.Random(0), skip_top_k=2)
     assert group[0] == "pos" and "fn0" not in group and "fn1" not in group
+    mixed = sample_lce_group(q, ["h0", "h1", "h2", "h3", "h4"], ["g0", "g1", "g2"], num_negatives=5, rng=random.Random(0), skip_top_k=1, num_random=2)
+    assert len(mixed) == 6 and mixed[0] == "pos" and sum(1 for x in mixed[1:] if x in {"g0", "g1", "g2"}) == 2
 
     # GradCache pointwise_bce matches direct backward
     w_direct = torch.nn.Linear(4, 1, bias=False)

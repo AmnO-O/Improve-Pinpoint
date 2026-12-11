@@ -64,8 +64,9 @@ def sample_lce_group(
     num_negatives: int = 7,
     rng=None,
     skip_top_k: int = 0,
+    num_random: int = 0,
 ):
-    """Build [pos, neg_1, ..., neg_n] mixing Stage-1 top-C hard negatives with CIRR subset_ids."""
+    """Build [pos, neg_1, ..., neg_n] mixing Stage-1 top-C hard negatives, CIRR subset_ids, and random gallery IDs."""
     rng = rng or random
     pos_id = query.positive_ids[0]
     ref_set = set(query.reference_ids)
@@ -75,15 +76,17 @@ def sample_lce_group(
     rng.shuffle(mined_negs)
     rng.shuffle(subset_negs)
 
-    negs = mined_negs[:max(1, num_negatives - 1)]
+    hard_cap = max(0, num_negatives - num_random) if num_random > 0 else max(1, num_negatives - 1)
+    subset_cap = hard_cap if num_random > 0 else num_negatives
+    negs = mined_negs[:hard_cap]
     for c in subset_negs:
-        if len(negs) >= num_negatives:
+        if len(negs) >= subset_cap:
             break
         negs.append(c)
-    while len(negs) < num_negatives:
-        cand = rng.choice(all_gallery_ids)
-        if cand != pos_id and cand not in ref_set and cand not in negs:
-            negs.append(cand)
+    avail = [c for c in all_gallery_ids if c != pos_id and c not in ref_set and c not in negs]
+    need = min(num_negatives - len(negs), len(avail))
+    if need > 0:
+        negs.extend(rng.sample(avail, need))
     return [pos_id] + negs[:num_negatives]
 
 
@@ -211,6 +214,7 @@ def main():
     parser.add_argument("--mine-max-queries", type=int, default=4000, help="Max CIRR train queries to mine (0 = all)")
     parser.add_argument("--top-c", type=int, default=20)
     parser.add_argument("--num-negatives", type=int, default=7)
+    parser.add_argument("--num-random", type=int, default=0, help="Reserve N negatives as random gallery samples")
     parser.add_argument("--micro-batch", type=int, default=2)
     parser.add_argument("--steps", type=int, default=200)
     parser.add_argument("--grad-accum", type=int, default=4)
@@ -336,6 +340,7 @@ def main():
                 cand_ids = sample_lce_group(
                     q, mined_map[q.query_id], all_gallery_ids,
                     num_negatives=args.num_negatives, rng=rng, skip_top_k=args.skip_top_k,
+                    num_random=args.num_random,
                 )
                 t_scores = None
             ref_imgs = []
