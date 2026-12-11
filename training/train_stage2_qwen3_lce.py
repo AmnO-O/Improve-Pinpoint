@@ -100,6 +100,7 @@ def grad_cache_lce_step(
     teacher_scores: torch.Tensor | None = None,
     distill_temp: float = 2.0,
     distill_mse_weight: float = 0.1,
+    grad_scaler=None,
 ) -> float:
     """Two-pass GradCache for LCE, Pointwise BCE, or Teacher Distillation at micro_batch VRAM."""
     with torch.no_grad():
@@ -112,8 +113,12 @@ def grad_cache_lce_step(
         loss = distill_loss(s_all, teacher_scores.to(s_all.device), temp=distill_temp, mse_weight=distill_mse_weight)
     else:
         loss = pointwise_bce_loss(s_all) if loss_type == "pointwise_bce" else lce_loss(s_all)
+    if not torch.isfinite(loss):
+        return float("nan")
     loss.backward()
     s_grads = s_all.grad.detach() * grad_scale
+    if grad_scaler is not None:
+        s_grads = grad_scaler.scale(s_grads)
 
     chunks = [cand_items[i:i + micro_batch] for i in range(0, len(cand_items), micro_batch)]
     offset = 0
@@ -304,6 +309,7 @@ def main():
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.01)
     scheduler = make_warmup_cosine_scheduler(optimizer, args.steps, warmup_ratio=0.10)
+    scaler = torch.amp.GradScaler("cuda", enabled=(dtype == torch.float16))
 
     prompt_helper = Qwen3VLReranker(raw_model, processor, yes_id, no_id, DEFAULT_SYSTEM_PROMPT, DEFAULT_INSTRUCT)
     zs_metrics, best_hit1, history = {}, 0.0, []
@@ -363,11 +369,14 @@ def main():
                 teacher_scores=t_scores,
                 distill_temp=args.distill_temp,
                 distill_mse_weight=args.distill_mse_weight,
+                grad_scaler=scaler,
             )
             step_loss += loss_val / local_accum
 
+        scaler.unscale_(optimizer)
         clip_grad_norm_(trainable, 1.0)
-        optimizer.step()
+        scaler.step(optimizer)
+        scaler.update()
         scheduler.step()
         optimizer.zero_grad(set_to_none=True)
         running_loss += step_loss
