@@ -268,6 +268,43 @@
 
 ---
 
+## Phase 6: `core-reranker-2b`, Bi-Encoder Ensembles, and 3-Term Combo Loss (`CIRR-Public = 0.736747`)
+
+### Phase 6a: Negative Results (Zero-Shot SQUARE `3×3` Grid, Bi-Encoder-Only Ensembles, Mixed-Negative LCE)
+- **Zero-shot SQUARE `3×3` Grid (`Qwen3-VL-2B-Instruct`, `100`q CIRR `val`, `cell_size=252`)**: `amnpham/improve-pinpoint-cirr-square-grid` v4 hit `top1_changed_rate = 0.0` (100/100 queries placed index `1` first, `R@1 = 0.4400` unchanged, `mAP@10 = 0.6025 -> 0.5969`, `1.98 s/q`), confirming 2B zero-shot lacks cross-image grid ranking ability.
+- **No-Reranker Multi-BiEncoder Ensembles (`4,181`q CIRR `val`, `amnpham/improve-pinpoint-cirr-biencoder-ens` v5)**:
+  - `Stage 1 Qwen3-LoRA` alone: `R@1 = 0.49701`, `R@50 = 0.97034`, `mAP@10 = 0.62252`.
+  - `Alibaba-NLP/core-emb-2b` (`2.13B`) alone: `R@1 = 0.40923`, `R@50 = 0.96030`.
+  - `BAAI/BGE-VL-large` (`0.43B`, uninitialized `MultiImageFusion`): `R@1 = 0.02320`, `R@50 = 0.37240`.
+  - Best no-reranker RRF (`Qwen3-LoRA + core-emb-2b`, `k=20`): `R@1 = 0.48696`; best no-reranker Z-score (`0.6 Qwen3 + 0.4 core-emb`): `R@1 = 0.50371`, `mAP@10 = 0.62682` (still `-4.52% R@1` behind `core-reranker-2b`).
+- **Stage 2 LCE (`1 pos + 3 hard[6..20] + 2 random`) on `core-reranker-2b`**: `amnpham/improve-pinpoint-stage2-core-lce` v3 (`grad_accum=16`, `lr=2e-6`, `GradScaler`, `150` steps) stabilized training loss (`0.85–1.05`) but stayed flat on `200`q `CIRR-dev` (`Hit@1 = 0.2850 -> 0.2850`, `mAP@10 = 0.3888 -> 0.3920`).
+
+### Phase 6b: Zero-Shot `Alibaba-NLP/core-reranker-2b` (`Pruned-25k`, `3.995B <= 4.00B`)
+- **Kernels**: `amnpham/improve-pinpoint-cirr-core-reranker` (`500`q `val`) & `amnpham/improve-pinpoint-cirr-public-core` (`4,181`q `CIRR-Public`, `top-c=20`, `2.27 s/q`).
+- **500q CIRR `val` (`top-c=20`)**: `α=0.40` reached **`R@1 = 0.5780`**, `R@5 = 0.8740`, **`mAP@10 = 0.6970`**; `α=0.70` lifted `NegR@1 (62q)` from `0.3710 -> 0.4839`. Asymmetric fusion (`delta = -0.016, p = 0.3366`) did not beat convex fusion.
+- **Full `4,181`q `CIRR-Public` (`< 4B`, `top-c=20`)**:
+  - Submitted (`α=0.40`): **`overall_score = 0.703288`** (`R@1 = 0.547955`, `R@5 = 0.830184`, `R@10 = 0.897393`, `mAP@10 = 0.665687`, `R@50 = 0.970342`, `NegR@1 = 0.4794`).
+  - Full `4,181`q `α` sweep & fusion check: `α=0.50` peaked at **`R@1 = 0.548912`**, `mAP@10 = 0.667196`, `NegR@1 = 0.4853`; `RRF (k=3)` dropped to `0.530256` (`p = 0.0000`) and 5-fold CV `LogReg` (`5/9/11` features) scored `0.5463–0.5475` (`p = 0.33–0.63`).
+
+### Phase 6c: 3-Term Combo Loss (`BCE + Gated KL + Hinge`) + Clean CIRR `img_set` Sampling (`overall_score = 0.736747`)
+- **Method (`training/train_stage2_qwen3_lce.py`)**:
+  - `rerank_combo_loss`: `weighted BCE (pos_weight=3.0)` + `0.5 · Gated KL(s0)` (applied only when frozen `disable_adapter()` base already ranks positive #1) + `0.5 · Hinge(delta=1.0)` against top-2 hardest negatives.
+  - `sample_clean_cirr_group`: `[pos, 3 CIRR img_set negatives, reference_image, 1 Stage-1 hard[10:]]` across all ~16k CIRR `train` queries (`--mine-max-queries 0`).
+  - **Train Kernel**: `amnpham/improve-pinpoint-stage2-core-combo` v4 (`Alibaba-NLP/core-reranker-2b`, `LoRA r=16, α=32`, `official-targets`, `lr=2e-5`, `grad_accum=16`, `300` steps, `GradScaler`).
+- **500q CIRR `val` (`top-c=20`, unpruned `4.255B`, `2.23–2.32 s/q`)**:
+  - `best_adapter (step 100, α=0.5)`: `R@1 = 0.6120`, `R@5 = 0.8960`, `mAP@10 = 0.7240` (`CIRR-dev Hit@1: 0.2850 -> 0.3350`).
+  - `last_adapter (step 300)`: `α=0.0` `R@1 = 0.6160`; **`α=0.30` peaked at `R@1 = 0.6380`, `R@5 = 0.9020`, `R@10 = 0.9380`, `mAP@10 = 0.7405`** (`α=0.40`: `R@10 = 0.9400`, `NegR@1 = 0.4839`).
+- **Full `4,181`q `CIRR-Public` (`amnpham/improve-pinpoint-cirr-combo-top50`, `last_adapter`, `top-c=50`, `α=0.30`, unpruned `4.255B`)**:
+
+| Configuration (`4,181`q CIRR-Public) | `R@1` | `R@5` | `R@10` | `R@25` | `R@50` | `mAP@10` | `overall_score` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Stage 1 Qwen3-LoRA` only (`α=1.00`) | `0.49701` | `0.79287` | `0.87826` | `0.94140` | `0.97034` | `0.62252` | — |
+| `core-reranker-2b` zero-shot (`p25k <4B`, `top-c=20`, `α=0.40`) | `0.54796` | `0.83018` | `0.89739` | `0.94140` | `0.97034` | `0.66569` | **`0.703288`** |
+| `combo last_adapter` pure S2 (`top-c=50`, `α=0.00`) | `0.54150` | `0.83210` | `0.90337` | `0.95432` | `0.97034` | `0.66400` | — |
+| **`combo last_adapter` (`top-c=50`, `α=0.30`)** *(Official)* | **`0.589572`** | **`0.859603`** | **`0.918919`** | **`0.958144`** | **`0.970342`** | **`0.702137`** | **`0.736747`** |
+
+---
+
 ## Architecture Decision (Decision Gate 1)
 
 - **`BAAI/BGE-VL-large` is insufficient as Stage 1 for PinPoint**: At 21,503 gallery images with realistic category proportions (Swap, 2-image Composition, Negation, and hard negatives), `BGE-VL-large` only reaches `Hit@50 = 12.5%` and `mAP@10 = 0.0059`. A Stage 2 reranker cannot recover targets that never enter Stage 1 top-50.
@@ -282,8 +319,8 @@
 | :--- | :--- | :---: | :---: | :---: |
 | **PinPoint 1,000q (Overall)** | `Qwen3-VL-2B + LoRA` $\rightarrow$ `Qwen3-VL-Reranker-2B` (`top-c=20`, `α=0.3`) | 4.26B | `P@1 = 0.4110`, `mAP@10 = 0.2634` | `+3.6% P@1`, `+15.7% rel mAP@10` vs. Stage 1 LoRA |
 | **PinPoint 1,006q (2-Image Only)** | Same + `<img1>:`/`<img2>:` labeling + `top-c=50` *(0 train)* | 4.26B | `mAP@10 = 0.0962`, `Hit@10 = 0.4036` | **`+11.3% rel mAP@10`**, `+2.88% Stage 1 Hit@50` |
-| **CIRR-Public (`4,181`q, $\le 4\text{B}$)** | `Qwen3-VL-2B + LoRA` $\rightarrow$ `Pruned-25k Qwen3-VL-Reranker-2B` (`logreg_cv`) | **~3.995B** | **`overall = 0.701139`**, **`R@1 = 0.5417`** | **`+0.0226` overall** vs. `LightOn 2.98B` (`-0.0007` vs. `4.26B`) |
-| **CIRR-Public (`4,181`q, Best)** | `Qwen3-VL-2B + LoRA` $\rightarrow$ `Qwen3-VL-Reranker-2B` (`α=0.3`) | 4.26B | **`overall = 0.701855`**, **`R@1 = 0.5417`** | **`+11.55% R@1`** vs. `BGE-VL-large` |
+| **CIRR-Public (`4,181`q, $\le 4\text{B}$)** | `Qwen3-VL-2B + LoRA` $\rightarrow$ `Pruned-25k core-reranker-2b` (`top-c=20`, `α=0.4`) | **~3.995B** | **`overall = 0.703288`**, **`R@1 = 0.5480`** | **`+0.0248` overall** vs. `LightOn 2.98B` (`+0.0021` vs. `Qwen3-Reranker p25k`) |
+| **CIRR-Public (`4,181`q, Best)** | `Qwen3-VL-2B + LoRA` $\rightarrow$ `core-reranker-2b + combo last_adapter` (`top-c=50`, `α=0.3`) | 4.26B | **`overall = 0.736747`**, **`R@1 = 0.5896`** | **`+0.0349` overall** vs. previous best `0.701855` |
 | **CIRR `val` (`500`q, $\le 4\text{B}$)** | `Qwen3-VL-2B + LoRA` $\rightarrow$ `Pruned-20k Qwen3-VL-Reranker-2B` (`logreg_cv` 5-feat) | **3.98B** | **`R@1 = 0.5560`**, `R@5 = 0.8680`, **`mAP@10 = 0.6862`** | **`+1.4%` R@1** vs. `α=0.3` (beats `4.26B` unpruned) |
 
 ### Core Engineering Takeaways
