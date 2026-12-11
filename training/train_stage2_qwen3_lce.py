@@ -364,9 +364,13 @@ def main():
     yes_id = tokenizer.encode("yes", add_special_tokens=False)[-1]
     no_id = tokenizer.encode("no", add_special_tokens=False)[-1]
 
+    if world_size > 1 and rank != 0:
+        dist.barrier()
     base_model = AutoModelForImageTextToText.from_pretrained(
         args.model_name, torch_dtype=dtype, trust_remote_code=True
     ).to(device)
+    if world_size > 1 and rank == 0:
+        dist.barrier()
     lora_alpha = args.lora_alpha if args.lora_alpha is not None else args.lora_r * 2
     targets = OFFICIAL_QWEN3_LORA_TARGETS if args.official_targets else None
     raw_model = apply_causal_lora(base_model, r=args.lora_r, lora_alpha=lora_alpha, lora_dropout=0.05, target_modules=targets)
