@@ -303,6 +303,27 @@
 | `combo last_adapter` pure S2 (`top-c=50`, `α=0.00`) | `0.54150` | `0.83210` | `0.90337` | `0.95432` | `0.97034` | `0.66400` | — |
 | **`combo last_adapter` (`top-c=50`, `α=0.30`)** *(Official)* | **`0.589572`** | **`0.859603`** | **`0.918919`** | **`0.958144`** | **`0.970342`** | **`0.702137`** | **`0.736747`** |
 
+### Phase 6d: Stage 1 `Recall@50..200` Scaling (`4,181`q CIRR `val`: `Qwen3-LoRA` vs. `core-emb-2b`)
+- **Kernels**: `amnpham/improve-pinpoint-cirr-s1-top200` (`Qwen3-VL-Embedding-2B + LoRA`) & `amnpham/improve-pinpoint-core-emb-top200` v3 (`Alibaba-NLP/core-emb-2b` zero-shot).
+
+| Cutoff | `Qwen3-LoRA` (`R@K`) | `core-emb-2b` (`R@K`) | Delta |
+| :--- | :---: | :---: | :---: |
+| `R@1` | **`0.497489`** | `0.409232` | `+0.088257` |
+| `R@5` | **`0.792633`** | `0.733796` | `+0.058837` |
+| `R@10` | **`0.878259`** | `0.835446` | `+0.042813` |
+| `R@20` | **`0.928486`** | `0.908395` | `+0.020091` |
+| `R@50` | **`0.970342`** | `0.960297` | `+0.010045` |
+| `R@60` | **`0.976321`** | `0.967711` | `+0.008610` |
+| `R@70` | **`0.979909`** | `0.972255` | `+0.007654` |
+| `R@80` | **`0.983018`** | `0.977039` | `+0.005979` |
+| `R@90` | **`0.986606`** | `0.981105` | `+0.005501` |
+| `R@100` | **`0.987563`** | `0.983497` | `+0.004066` |
+| `R@120` | **`0.989715`** | `0.988280` | `+0.001435` |
+| `R@150` | **`0.993781`** | `0.992346` | `+0.001435` |
+| `R@200` | **`0.996412`** | `0.994021` | `+0.002391` |
+
+- **Takeaway**: `Qwen3-LoRA` outperforms zero-shot `core-emb-2b` at every cutoff (`R@1..200`) and already reaches `0.9866` at `K=90` (`0.9876` at `K=100`). Fine-tuning `core-emb-2b` with CIRR LoRA is currently running in `amnpham/improve-pinpoint-core-emb-lora` v2.
+
 ---
 
 ## Architecture Decision (Decision Gate 1)
