@@ -185,6 +185,7 @@ def sample_mined_batch_targets(batch, hard_negatives: int, rng, mined_map=None, 
 def main():
     parser = argparse.ArgumentParser(description="Train Qwen3-VL-Embedding-2B with PEFT LoRA on CIRR")
     parser.add_argument("--cirr-root", required=True)
+    parser.add_argument("--model-name", default=None, help="Optional HF model name override (e.g. Alibaba-NLP/core-emb-2b)")
     parser.add_argument("--mined-cache", default=None, help="Optional cirr_stage1_mined.pt for hard negatives")
     parser.add_argument("--skip-top-k", type=int, default=3, help="Skip top-k mined candidates to reduce CIRR false negatives")
     parser.add_argument("--dev-size", type=int, default=500, help="CIRR-dev split size for checkpointing when PinPoint dev is omitted")
@@ -219,7 +220,7 @@ def main():
         device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
     seed_everything(args.seed + rank)
-    qcfg = Qwen3ModelConfig()
+    qcfg = Qwen3ModelConfig(name=args.model_name) if args.model_name else Qwen3ModelConfig()
     dtype = torch.float16 if device.type == "cuda" else torch.float32
     processor = AutoProcessor.from_pretrained(qcfg.name, trust_remote_code=True)
     if hasattr(processor, "tokenizer"):
