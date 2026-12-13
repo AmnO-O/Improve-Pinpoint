@@ -68,10 +68,10 @@ def _rerank_worker(rank: int, world_size: int, rcfg: RerankerConfig, queries: li
     )
     probs = {}
     for q in queries[rank::world_size]:
-        cids = cand_map[q.query_id][:rcfg.top_c]
+        cids = [c for c in cand_map[q.query_id] if c in gallery][:rcfg.top_c]
         probs[q.query_id] = reranker.score_candidates(
             [gallery[r] for r in q.reference_ids], q.instruction,
-            [gallery.get(c) or gallery.get(c.replace("cirr:val:i:", "")) or gallery[f"cirr:val:i:{c}"] for c in cids],
+            [gallery[c] for c in cids],
             batch_size=rcfg.batch_size
         )
     torch.save({"probs": probs, "params": sum(p.numel() for p in reranker.parameters())}, Path(out_dir) / f"s2_rank_{rank}.pt")
