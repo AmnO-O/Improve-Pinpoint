@@ -118,7 +118,7 @@ def main():
         cached = torch.load(cache_path, map_location="cpu", weights_only=True)
         predictions, scores_map, s1_params = cached["preds"], cached["scores"], cached.get("stage1_params", 2127532032)
         if predictions and not next(iter(predictions)).startswith("cirr:"):
-            predictions = {f"cirr:val:q:{k}": v for k, v in predictions.items()}
+            predictions = {f"cirr:val:q:{k}": [c if c.startswith("cirr:") else f"cirr:val:i:{c}" for c in v] for k, v in predictions.items()}
             scores_map = {f"cirr:val:q:{k}": v for k, v in scores_map.items()}
         print(f"Loaded Stage 1 cache from {cache_path}")
     else:
