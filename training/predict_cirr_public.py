@@ -123,6 +123,10 @@ def main():
         if predictions and not next(iter(predictions)).startswith("cirr:"):
             predictions = {f"cirr:val:q:{k}": [f"cirr:val:i:{c}" if (g_prefixed and not c.startswith("cirr:")) else c for c in v] for k, v in predictions.items()}
             scores_map = {f"cirr:val:q:{k}": v for k, v in scores_map.items()}
+        for k in list(predictions.keys()):
+            keep = [(c, s) for c, s in zip(predictions[k], scores_map[k]) if c in data.gallery]
+            predictions[k] = [c for c, _ in keep]
+            scores_map[k] = [s for _, s in keep]
         print(f"Loaded Stage 1 cache from {cache_path}")
     else:
         if num_gpus > 1:
