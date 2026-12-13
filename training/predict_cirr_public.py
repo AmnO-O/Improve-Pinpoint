@@ -68,7 +68,7 @@ def _rerank_worker(rank: int, world_size: int, rcfg: RerankerConfig, queries: li
     )
     probs = {}
     for q in queries[rank::world_size]:
-        cids = [c for c in cand_map[q.query_id] if c in gallery][:rcfg.top_c]
+        cids = cand_map[q.query_id][:rcfg.top_c]
         probs[q.query_id] = reranker.score_candidates(
             [gallery[r] for r in q.reference_ids], q.instruction,
             [gallery[c] for c in cids],
@@ -119,14 +119,16 @@ def main():
     if cache_path and cache_path.is_file():
         cached = torch.load(cache_path, map_location="cpu", weights_only=True)
         predictions, scores_map, s1_params = cached["preds"], cached["scores"], cached.get("stage1_params", 2127532032)
-        g_prefixed = next(iter(data.gallery)).startswith("cirr:")
-        if predictions and not next(iter(predictions)).startswith("cirr:"):
-            predictions = {f"cirr:val:q:{k}": [f"cirr:val:i:{c}" if (g_prefixed and not c.startswith("cirr:")) else c for c in v] for k, v in predictions.items()}
-            scores_map = {f"cirr:val:q:{k}": v for k, v in scores_map.items()}
-        for k in list(predictions.keys()):
-            keep = [(c, s) for c, s in zip(predictions[k], scores_map[k]) if c in data.gallery]
-            predictions[k] = [c for c, _ in keep]
-            scores_map[k] = [s for _, s in keep]
+        g_sample = next(iter(data.gallery))
+        g_prefix = g_sample.rsplit(":", 1)[0] + ":" if ":" in g_sample else ""
+        q_sample = data.queries[0].query_id
+        q_prefix = q_sample.rsplit(":", 1)[0] + ":" if ":" in q_sample else ""
+        if predictions and q_prefix and not next(iter(predictions)).startswith(q_prefix):
+            predictions = {f"{q_prefix}{k}": [c if (not g_prefix or c.startswith(g_prefix)) else f"{g_prefix}{c}" for c in v] for k, v in predictions.items()}
+            scores_map = {f"{q_prefix}{k}": v for k, v in scores_map.items()}
+        assert all(q.query_id in predictions and len(predictions[q.query_id]) >= args.top_c for q in data.queries), "Stage 1 cache missing queries or candidates"
+        missing_g = {c for q in data.queries for c in predictions[q.query_id][:args.top_c] if c not in data.gallery}
+        assert not missing_g, f"Stage 1 cache has {len(missing_g)} candidate IDs not in gallery, e.g. {next(iter(missing_g))}"
         print(f"Loaded Stage 1 cache from {cache_path}")
     else:
         if num_gpus > 1:
