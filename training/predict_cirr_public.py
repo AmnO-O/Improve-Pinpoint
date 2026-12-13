@@ -117,8 +117,9 @@ def main():
     if cache_path and cache_path.is_file():
         cached = torch.load(cache_path, map_location="cpu", weights_only=True)
         predictions, scores_map, s1_params = cached["preds"], cached["scores"], cached.get("stage1_params", 2127532032)
+        g_prefixed = next(iter(data.gallery)).startswith("cirr:")
         if predictions and not next(iter(predictions)).startswith("cirr:"):
-            predictions = {f"cirr:val:q:{k}": [c if c.startswith("cirr:") else f"cirr:val:i:{c}" for c in v] for k, v in predictions.items()}
+            predictions = {f"cirr:val:q:{k}": [f"cirr:val:i:{c}" if (g_prefixed and not c.startswith("cirr:")) else c for c in v] for k, v in predictions.items()}
             scores_map = {f"cirr:val:q:{k}": v for k, v in scores_map.items()}
         print(f"Loaded Stage 1 cache from {cache_path}")
     else:
