@@ -116,7 +116,7 @@ def main():
     cache_path = Path(args.stage1_cache) if args.stage1_cache else None
     if cache_path and cache_path.is_file():
         cached = torch.load(cache_path, map_location="cpu", weights_only=True)
-        predictions, scores_map, s1_params = cached["preds"], cached["scores"], cached["stage1_params"]
+        predictions, scores_map, s1_params = cached["preds"], cached["scores"], cached.get("stage1_params", 2127532032)
         print(f"Loaded Stage 1 cache from {cache_path}")
     else:
         if num_gpus > 1:
