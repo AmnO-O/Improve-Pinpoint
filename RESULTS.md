@@ -322,7 +322,21 @@
 | `R@150` | **`0.993781`** | `0.992346` | `+0.001435` |
 | `R@200` | **`0.996412`** | `0.994021` | `+0.002391` |
 
-- **Takeaway**: `Qwen3-LoRA` outperforms zero-shot `core-emb-2b` at every cutoff (`R@1..200`) and already reaches `0.9866` at `K=90` (`0.9876` at `K=100`). Fine-tuning `core-emb-2b` with CIRR LoRA is currently running in `amnpham/improve-pinpoint-core-emb-lora` v2.
+- **Takeaway**: `Qwen3-LoRA` outperforms zero-shot `core-emb-2b` at every cutoff (`R@1..200`) and already reaches `0.9866` at `K=90` (`0.9876` at `K=100`).
+
+### Phase 6e: `core-emb-2b + LoRA` Stage 1 + `core-reranker-2b` Combo 600-Step Stage 2 (`4,181`q CIRR-Public)
+- **Stage 1 (`amnpham/improve-pinpoint-core-emb-lora` v2 + `amnpham/improve-pinpoint-core-emb-lora-top200` v2)**: PEFT LoRA (`r=16, alpha=32, lr=2e-5`, step 200 `best_adapter`) on `Alibaba-NLP/core-emb-2b` jumped from `R@1 = 0.409232 -> 0.533365` (`+3.59%` over `Qwen3-LoRA`) and `R@50 = 0.960297 -> 0.974647` (`R@100 = 0.987084`, `R@120 = 0.990433`, `mAP@10 = 0.652074`).
+- **Stage 2 (`amnpham/improve-pinpoint-stage2-core-combo-600` v2)**: `Alibaba-NLP/core-reranker-2b` trained for `600` steps with `combo` loss (`eval_every=999999`), reaching `CIRR-dev Hit@1 = 0.3450, mAP@10 = 0.4598` and `500`q val `α=0.40 R@1 = 0.6400, mAP@10 = 0.7438`.
+- **Full `4,181`q `CIRR-Public` (`amnpham/improve-pinpoint-core-emb-s2-600-top50`, `top-c=50`)**:
+
+| Configuration (`4,181`q CIRR-Public) | `R@1` | `R@5` | `R@10` | `R@25` | `R@50` | `mAP@10` | `overall_score` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Stage 1 core-emb-2b + LoRA` only (`α=1.00`) | `0.533365` | `0.818464` | `0.887826` | `0.948099` | `0.974647` | `0.652074` | — |
+| `combo step=600` pure S2 (`top-c=50`, `α=0.00`) | `0.558957` | `0.840469` | `0.911265` | `0.960536` | `0.974647` | `0.677718` | — |
+| `combo step=600` (`top-c=50`, `α=0.30`) | `0.593877` | **`0.863430`** | **`0.921789`** | **`0.962928`** | `0.974647` | `0.707405` | — |
+| **`combo step=600` (`top-c=50`, `α=0.40`)** *(Official)* | **`0.596986`** | `0.858407` | `0.920832` | `0.962688` | **`0.974647`** | **`0.708346`** | **`0.742192`** |
+
+- **Takeaway**: Pairing `core-emb-2b + LoRA` Stage 1 with `600`-step `combo` Stage 2 set a new best CIRR-Public `overall_score = 0.742192` (`+0.005445` over Phase 6c's `0.736747`), with pure S2 `R@1` rising `+1.75%` (`0.54150 -> 0.55896`).
 
 ---
 
