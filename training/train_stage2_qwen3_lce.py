@@ -301,6 +301,8 @@ def main():
     parser.add_argument("--distill-mse-weight", type=float, default=0.1)
     parser.add_argument("--lr", type=float, default=1e-5)
     parser.add_argument("--eval-every", type=int, default=50)
+    parser.add_argument("--save-every", type=int, default=0, help="Optional checkpoint interval (steps) independent of eval")
+    parser.add_argument("--balance-classes", action="store_true", help="Balance training queries across intent/class buckets (negation, color/attr, count/spatial, swap/style, other)")
     parser.add_argument("--eval-queries", type=int, default=200)
     parser.add_argument("--max-pixels", type=int, default=448 * 448)
     parser.add_argument("--mine-only", action="store_true", help="Only mine Stage 1 hard negatives using all GPUs and exit")
@@ -384,7 +386,7 @@ def main():
 
     prompt_helper = Qwen3VLReranker(raw_model, processor, yes_id, no_id, DEFAULT_SYSTEM_PROMPT, DEFAULT_INSTRUCT)
     zs_metrics, best_hit1, history = {}, 0.0, []
-    if rank == 0:
+    if rank == 0 and args.eval_every <= args.steps:
         zs_metrics = evaluate_cirr_dev(raw_model, processor, yes_id, no_id, dev_queries, full_train.gallery, mined_map, top_c=args.top_c)
         best_hit1 = zs_metrics["Hit@1"]
         history.append({"step": 0, **zs_metrics})
@@ -394,6 +396,30 @@ def main():
     if world_size > 1:
         dist.barrier()
 
+    query_buckets = None
+    if args.balance_classes:
+        import re
+        bucket_pats = [
+            ("negation", re.compile(r"\b(without|no|not|instead|remove|removed|removing|missing|less|fewer|don't|doesn't|neither|none|except)\b", re.I)),
+            ("count_spatial", re.compile(r"\b(one|two|three|four|five|more|fewer|pair|group|only|left|right|background|foreground|front|behind|next to|center)\b", re.I)),
+            ("color_attr", re.compile(r"\b(red|blue|green|black|white|pink|yellow|purple|brown|gray|orange|gold|silver|dark|light|bright|striped|floral|wooden|metal)\b", re.I)),
+            ("swap_style", re.compile(r"\b(change|replace|swap|different|similar|same|style|wearing|holding|standing|sitting|looking)\b", re.I)),
+        ]
+        buckets = {name: [] for name, _ in bucket_pats}
+        buckets["other"] = []
+        for q_item in train_queries:
+            matched = False
+            for bname, pat in bucket_pats:
+                if pat.search(q_item.instruction):
+                    buckets[bname].append(q_item)
+                    matched = True
+                    break
+            if not matched:
+                buckets["other"].append(q_item)
+        query_buckets = [v for v in buckets.values() if v]
+        if rank == 0:
+            print("Balanced query buckets:", {k: len(v) for k, v in buckets.items()})
+
     rng = random.Random(args.seed + rank)
     local_accum = max(1, args.grad_accum // world_size)
     running_loss = 0.0
@@ -402,7 +428,7 @@ def main():
     for step in range(1, args.steps + 1):
         step_loss = 0.0
         for accum_idx in range(local_accum):
-            q = rng.choice(train_queries)
+            q = rng.choice(rng.choice(query_buckets)) if query_buckets else rng.choice(train_queries)
             if teacher_logits is not None:
                 cand_ids = teacher_cands[q.query_id]
                 raw_t = teacher_logits[q.query_id]
@@ -472,7 +498,14 @@ def main():
             print(f"step={step}/{args.steps} {args.loss_type}_loss={running_loss / 10:.4f} lr={scheduler.get_last_lr()[0]:.2e}")
             running_loss = 0.0
 
-        if step % args.eval_every == 0 or step == args.steps:
+        if args.save_every > 0 and step % args.save_every == 0:
+            if rank == 0:
+                raw_model.save_pretrained(out_dir / f"step_{step}_adapter")
+                processor.save_pretrained(out_dir / f"step_{step}_adapter")
+            if world_size > 1:
+                dist.barrier()
+
+        if args.eval_every <= args.steps and (step % args.eval_every == 0 or step == args.steps):
             if rank == 0:
                 metrics = evaluate_cirr_dev(raw_model, processor, yes_id, no_id, dev_queries, full_train.gallery, mined_map, top_c=args.top_c)
                 history.append({"step": step, **metrics})
