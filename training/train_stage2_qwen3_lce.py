@@ -302,6 +302,7 @@ def main():
     parser.add_argument("--lr", type=float, default=1e-5)
     parser.add_argument("--eval-every", type=int, default=50)
     parser.add_argument("--save-every", type=int, default=0, help="Optional checkpoint interval (steps) independent of eval")
+    parser.add_argument("--resume-from", default=None, help="Optional adapter dir with training_state.pt to resume training")
     parser.add_argument("--balance-classes", action="store_true", help="Balance training queries across intent/class buckets (negation, color/attr, count/spatial, swap/style, other)")
     parser.add_argument("--eval-queries", type=int, default=200)
     parser.add_argument("--max-pixels", type=int, default=448 * 448)
@@ -375,7 +376,11 @@ def main():
         dist.barrier()
     lora_alpha = args.lora_alpha if args.lora_alpha is not None else args.lora_r * 2
     targets = OFFICIAL_QWEN3_LORA_TARGETS if args.official_targets else None
-    raw_model = apply_causal_lora(base_model, r=args.lora_r, lora_alpha=lora_alpha, lora_dropout=0.05, target_modules=targets)
+    if args.resume_from:
+        from peft import PeftModel
+        raw_model = PeftModel.from_pretrained(base_model, args.resume_from, is_trainable=True)
+    else:
+        raw_model = apply_causal_lora(base_model, r=args.lora_r, lora_alpha=lora_alpha, lora_dropout=0.05, target_modules=targets)
     raw_model.train()
     model = DDP(raw_model, device_ids=[local_rank], find_unused_parameters=False) if world_size > 1 else raw_model
 
@@ -383,6 +388,17 @@ def main():
     optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.01)
     scheduler = make_warmup_cosine_scheduler(optimizer, args.steps, warmup_ratio=0.10)
     scaler = torch.amp.GradScaler("cuda", enabled=(dtype == torch.float16))
+    start_step = 0
+    if args.resume_from:
+        st_path = Path(args.resume_from) / "training_state.pt"
+        if st_path.is_file():
+            st = torch.load(st_path, map_location="cpu", weights_only=False)
+            optimizer.load_state_dict(st["optimizer"])
+            scheduler.load_state_dict(st["scheduler"])
+            scaler.load_state_dict(st["scaler"])
+            start_step = int(st.get("step", 0))
+            if rank == 0:
+                print(f"Resumed optimizer/scheduler/scaler from {st_path} at step={start_step}")
 
     prompt_helper = Qwen3VLReranker(raw_model, processor, yes_id, no_id, DEFAULT_SYSTEM_PROMPT, DEFAULT_INSTRUCT)
     zs_metrics, best_hit1, history = {}, 0.0, []
@@ -425,7 +441,7 @@ def main():
     running_loss = 0.0
     optimizer.zero_grad(set_to_none=True)
 
-    for step in range(1, args.steps + 1):
+    for step in range(start_step + 1, args.steps + 1):
         step_loss = 0.0
         for accum_idx in range(local_accum):
             q = rng.choice(rng.choice(query_buckets)) if query_buckets else rng.choice(train_queries)
@@ -500,8 +516,10 @@ def main():
 
         if args.save_every > 0 and step % args.save_every == 0:
             if rank == 0:
-                raw_model.save_pretrained(out_dir / f"step_{step}_adapter")
-                processor.save_pretrained(out_dir / f"step_{step}_adapter")
+                ckpt_dir = out_dir / f"step_{step}_adapter"
+                raw_model.save_pretrained(ckpt_dir)
+                processor.save_pretrained(ckpt_dir)
+                torch.save({"step": step, "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(), "scaler": scaler.state_dict()}, ckpt_dir / "training_state.pt")
             if world_size > 1:
                 dist.barrier()
 
@@ -518,7 +536,10 @@ def main():
                 dist.barrier()
 
     if rank == 0:
-        raw_model.save_pretrained(out_dir / "last_adapter")
+        last_dir = out_dir / "last_adapter"
+        raw_model.save_pretrained(last_dir)
+        processor.save_pretrained(last_dir)
+        torch.save({"step": args.steps, "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(), "scaler": scaler.state_dict()}, last_dir / "training_state.pt")
         (out_dir / "train_summary.json").write_text(
             json.dumps({"zero_shot_dev": zs_metrics, "best_dev_hit1": best_hit1, "history": history}, indent=2),
             encoding="utf-8",
