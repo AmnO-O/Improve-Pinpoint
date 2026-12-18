@@ -340,6 +340,13 @@
 
 ---
 
+## Phase 7: PinPoint Private Test (`7,635` queries × `109,600` gallery images)
+- **Dataset**: `CS419_18798_released-pirvate-data.zip` (`7,635` queries: `6,629` 1-img + `1,006` 2-img, `791` negation `10.4%`; `109,600` Pinterest `736x` images, `2` failed URLs masked).
+- **Stage 1 Index (`ieltsmater/improve-pinpoint-private-s1-part0` & `part1`)**: `Alibaba-NLP/core-emb-2b + LoRA` (`best_adapter`, `fp16` index cached).
+- **Stage 1 Only Submission (`submission_pinpoint_private_s1.zip`)**: **`overall_score = 0.179965`** *(no Stage 2 reranker yet; Stage 2 `core-reranker-2b + combo step=600` `top-c=50` running in `ieltsmater/improve-pinpoint-private-s2-part0` & `part1`)*.
+
+---
+
 ## Architecture Decision (Decision Gate 1)
 
 - **`BAAI/BGE-VL-large` is insufficient as Stage 1 for PinPoint**: At 21,503 gallery images with realistic category proportions (Swap, 2-image Composition, Negation, and hard negatives), `BGE-VL-large` only reaches `Hit@50 = 12.5%` and `mAP@10 = 0.0059`. A Stage 2 reranker cannot recover targets that never enter Stage 1 top-50.
