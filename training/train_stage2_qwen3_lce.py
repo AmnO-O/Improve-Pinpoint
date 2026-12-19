@@ -166,11 +166,15 @@ def grad_cache_lce_step(
     base_scores: torch.Tensor | None = None,
 ) -> float:
     """Two-pass GradCache for LCE, Pointwise BCE, Combo, or Teacher Distillation at micro_batch VRAM."""
+    chunks = [cand_items[i:i + micro_batch] for i in range(0, len(cand_items), micro_batch)]
+    rng_states = []
     with torch.no_grad():
-        s_chunks = [
-            score_chunk_fn(cand_items[i:i + micro_batch]).detach().float()
-            for i in range(0, len(cand_items), micro_batch)
-        ]
+        s_chunks = []
+        for chunk in chunks:
+            cpu_st = torch.get_rng_state()
+            cuda_st = torch.cuda.get_rng_state() if torch.cuda.is_available() else None
+            rng_states.append((cpu_st, cuda_st))
+            s_chunks.append(score_chunk_fn(chunk).detach().float())
     s_all = torch.cat(s_chunks, dim=0).requires_grad_(True)
     if teacher_scores is not None:
         loss = distill_loss(s_all, teacher_scores.to(s_all.device), temp=distill_temp, mse_weight=distill_mse_weight)
@@ -186,11 +190,15 @@ def grad_cache_lce_step(
     if grad_scaler is not None:
         s_grads = grad_scaler.scale(s_grads)
 
-    chunks = [cand_items[i:i + micro_batch] for i in range(0, len(cand_items), micro_batch)]
     offset = 0
     for idx, chunk in enumerate(chunks):
+        cpu_st, cuda_st = rng_states[idx]
         ctx = no_sync_ctx_fn(idx == len(chunks) - 1) if no_sync_ctx_fn else nullcontext()
-        with ctx:
+        devs = [torch.cuda.current_device()] if cuda_st is not None else []
+        with ctx, torch.random.fork_rng(devices=devs):
+            torch.set_rng_state(cpu_st)
+            if cuda_st is not None:
+                torch.cuda.set_rng_state(cuda_st)
             s_mb = score_chunk_fn(chunk).float()
             s_mb.backward(s_grads[offset:offset + len(s_mb)])
         offset += len(chunk)
