@@ -1,0 +1,561 @@
+"""Comprehensive CPU tests for all optimal patches (Core, Stage 2, Stage 1, PinPoint S1/S2)."""
+from __future__ import annotations
+
+import ast
+import inspect
+import json
+import math
+import random
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+import torch.nn as nn
+from PIL import Image
+from tokenizers import Tokenizer
+from tokenizers.models import BPE
+from tokenizers.pre_tokenizers import Whitespace
+
+from ml.pipeline import _temp_softmax, fuse_and_rerank
+from ml.reranker import (
+    LightOnListwiseReranker,
+    prune_qwen_reranker_vocab,
+    prune_vocab_for_4b,
+)
+from training.datasets import Query
+from training.encode_pinpoint_private_s1 import _download_one
+from training.rerank_pinpoint_private_s2 import _compute_s1_top_k
+from training.stage2_public_loss import (
+    LossConfig,
+    align_teacher_logits,
+    build_public_slate,
+    grad_cache_public_step,
+    public_list_loss,
+)
+from training.train_stage1_qwen3 import (
+    all_gather_with_grad,
+    fp32_infonce_loss,
+    grad_cache_step,
+)
+from training.train_stage2_qwen3_lce import sample_clean_cirr_group
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+# ---------------------------------------------------------------------------
+# 1. ml.pipeline.fuse_and_rerank
+# ---------------------------------------------------------------------------
+
+
+def test_fuse_and_rerank_temp_softmax_math_and_stability():
+    cids = ["c0", "c1", "c2", "c3"]
+    s1 = [0.85, 0.80, 0.70, 0.40]
+    logits = [1.0, 5.0, 2.0, -3.0]
+    alpha, t1, t2 = 0.15, 0.12, 5.0
+
+    p1 = torch.softmax(torch.tensor(s1, dtype=torch.float32) / t1, dim=0)
+    p2 = torch.softmax(torch.tensor(logits, dtype=torch.float32) / t2, dim=0)
+    expected_scores = (alpha * p1 + (1.0 - alpha) * p2).tolist()
+    expected_order = [cid for _, cid in sorted(zip(expected_scores, cids), key=lambda x: (-x[0], x[1]))]
+
+    got = fuse_and_rerank(
+        cids, s1, rerank_logits=logits, alpha=alpha, fusion_mode="temp_softmax", t1=t1, t2=t2
+    )
+    assert got == expected_order
+    assert math.isclose(sum(_temp_softmax(s1, t1)), 1.0, abs_tol=1e-6)
+
+    # Stability with huge / extreme logits (no NaN/Inf)
+    huge_logits = [1e4, 1e4 + 5.0, -1e4, -1e9]
+    huge_s1 = [1e4, 1e4 - 0.5, 0.0, -1e9]
+    stable_p = _temp_softmax(huge_logits, t2)
+    assert all(math.isfinite(x) for x in stable_p)
+    assert math.isclose(sum(stable_p), 1.0, abs_tol=1e-6)
+    got_huge = fuse_and_rerank(
+        cids, huge_s1, rerank_logits=huge_logits, alpha=0.15, fusion_mode="temp_softmax", t1=0.12, t2=5.0
+    )
+    assert got_huge[0] == "c1"
+    assert got_huge[-1] == "c3"
+
+
+def test_fuse_and_rerank_logits_avoid_sigmoid_clip_loss():
+    """Passing raw logits via scores_are_logits=True or rerank_logits preserves ordering above float32 sigmoid saturation."""
+    cids = ["sat_high", "sat_higher", "neg"]
+    s1 = [0.5, 0.5, 0.5]  # tied Stage 1 scores
+    raw_logits = [20.0, 25.0, -25.0]
+
+    # Sigmoid in float32 saturates both 20.0 and 25.0 to 1.0 -> clip(1-1e-6) ties them
+    probs = [float(torch.sigmoid(torch.tensor(x))) for x in raw_logits]
+    assert probs[0] == probs[1] == 1.0
+
+    # With rerank_logits / scores_are_logits=True, sat_higher (25.0) strictly beats sat_high (20.0)
+    out_kw = fuse_and_rerank(cids, s1, rerank_logits=raw_logits, alpha=0.15, fusion_mode="temp_softmax", t1=0.12, t2=5.0)
+    out_flag = fuse_and_rerank(cids, s1, raw_logits, alpha=0.15, fusion_mode="temp_softmax", t1=0.12, t2=5.0, scores_are_logits=True)
+    assert out_kw == ["sat_higher", "sat_high", "neg"]
+    assert out_flag == ["sat_higher", "sat_high", "neg"]
+
+
+def test_fuse_and_rerank_backward_compat_z_logit_and_weights():
+    cids = ["a", "b", "c"]
+    s1 = [0.9, 0.5, 0.1]
+    probs = [0.2, 0.9, 0.1]
+    tail = ["t1", "a", "t2"]
+
+    # Default fusion_mode="z_logit"
+    out_default = fuse_and_rerank(cids, s1, probs, alpha=0.5, tail_ids=tail)
+    out_explicit = fuse_and_rerank(cids, s1, probs, alpha=0.5, tail_ids=tail, fusion_mode="z_logit")
+    assert out_default == out_explicit
+    assert out_default[-2:] == ["t1", "t2"]
+    assert len(out_default) == 5  # duplicate "a" in tail_ids deduplicated
+
+    # 5-feature linear fusion_weights
+    out_lin = fuse_and_rerank(cids, s1, probs, fusion_weights=[1.0, 0.0, 0.5, 0.0, 0.0])
+    assert out_lin == ["a", "b", "c"]
+
+    with pytest.raises(ValueError, match="Unsupported fusion_mode"):
+        fuse_and_rerank(cids, s1, probs, fusion_mode="bad_mode")
+    with pytest.raises(ValueError, match="temperature must be positive"):
+        fuse_and_rerank(cids, s1, probs, fusion_mode="temp_softmax", t1=0.0)
+
+
+# ---------------------------------------------------------------------------
+# 2. ml.reranker: prune_vocab_for_4b / LightOnListwiseReranker
+# ---------------------------------------------------------------------------
+
+
+def _make_mock_tokenizer_and_model(vocab_size: int = 40, hidden: int = 8, tied: bool = True, with_bias: bool = False):
+    vocab = {"y": 0, "e": 1, "s": 2, "ye": 3, "n": 4, "o": 5}
+    for i in range(6, vocab_size - 4):
+        vocab[f"tok_{i}"] = i
+    vocab["yes"] = vocab_size - 4
+    vocab["no"] = vocab_size - 3
+    vocab["<eos>"] = vocab_size - 2
+    vocab["<img_tok>"] = vocab_size - 1
+    merges = [("y", "e"), ("ye", "s"), ("n", "o")]
+    tok_backend = Tokenizer(BPE(vocab=vocab, merges=merges))
+    tok_backend.pre_tokenizer = Whitespace()
+    tok_backend.add_special_tokens(["<eos>", "<img_tok>"])
+
+    class MockFastTokenizer:
+        def __init__(self, backend):
+            self._tokenizer = backend
+            self.vocab_size = vocab_size
+            self.eos_token_id = vocab_size - 2
+
+        def encode(self, text, add_special_tokens=False):
+            return self._tokenizer.encode(text, add_special_tokens=add_special_tokens).ids
+
+    class MockVLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = nn.Embedding(vocab_size, hidden)
+            self.head = nn.Linear(hidden, vocab_size, bias=with_bias)
+            with torch.no_grad():
+                for i in range(vocab_size):
+                    self.embed.weight[i] = float(i)
+                    self.head.weight[i] = float(i + 1000)
+                if with_bias:
+                    self.head.bias.copy_(torch.arange(vocab_size, dtype=torch.float32))
+            if tied:
+                self.head.weight = self.embed.weight
+            # Deliberately set top-level tie_word_embeddings=False (like composite VLM configs)
+            self.config = SimpleNamespace(
+                vocab_size=vocab_size,
+                tie_word_embeddings=False,
+                eos_token_id=vocab_size - 2,
+                image_token_id=vocab_size - 1,
+                text_config=SimpleNamespace(vocab_size=vocab_size, eos_token_id=vocab_size - 2),
+            )
+            self.generation_config = SimpleNamespace(eos_token_id=[vocab_size - 2])
+
+        def get_input_embeddings(self):
+            return self.embed
+
+        def set_input_embeddings(self, mod):
+            self.embed = mod
+
+        def get_output_embeddings(self):
+            return self.head
+
+        def set_output_embeddings(self, mod):
+            self.head = mod
+
+    tok = MockFastTokenizer(tok_backend)
+    proc = SimpleNamespace(tokenizer=tok, image_token_id=vocab_size - 1)
+    return MockVLM(), proc
+
+
+def test_prune_vocab_for_4b_tied_and_untied():
+    assert prune_vocab_for_4b is prune_qwen_reranker_vocab
+
+    # Case A: Tied weights stay tied even when model.config.tie_word_embeddings is False
+    model_tied, proc_tied = _make_mock_tokenizer_and_model(vocab_size=40, hidden=8, tied=True)
+    orig_yes_emb = model_tied.get_input_embeddings().weight[36].clone()
+    new_v = prune_vocab_for_4b(model_tied, proc_tied, keep_bpe_tokens=10)
+    # Kept: 0..9 (10) + yes(36) + no(37) + <eos>(38) + <img_tok>(39) = 14
+    assert new_v == 14
+    assert model_tied.get_input_embeddings().weight.shape == (14, 8)
+    assert model_tied.get_output_embeddings().weight.shape == (14, 8)
+    assert model_tied.get_output_embeddings().weight is model_tied.get_input_embeddings().weight
+    yes_new_id = proc_tied.tokenizer.encode("yes", add_special_tokens=False)[0]
+    no_new_id = proc_tied.tokenizer.encode("no", add_special_tokens=False)[0]
+    assert torch.equal(model_tied.get_input_embeddings().weight[yes_new_id], orig_yes_emb)
+    assert yes_new_id != no_new_id
+    assert model_tied.config.vocab_size == 14
+    assert model_tied.config.text_config.vocab_size == 14
+    assert model_tied.config.image_token_id == 13
+    assert model_tied.generation_config.eos_token_id == [12]
+
+    # Case B: Untied weights slice BOTH embed_tokens and lm_head independently (including bias)
+    model_untied, proc_untied = _make_mock_tokenizer_and_model(vocab_size=40, hidden=8, tied=False, with_bias=True)
+    orig_emb_36 = model_untied.get_input_embeddings().weight[36].clone()
+    orig_head_36 = model_untied.get_output_embeddings().weight[36].clone()
+    orig_bias_36 = model_untied.get_output_embeddings().bias[36].clone()
+    new_v_u = prune_vocab_for_4b(model_untied, proc_untied, keep_bpe_tokens=10)
+    assert new_v_u == 14
+    assert model_untied.get_input_embeddings().weight.shape == (14, 8)
+    assert model_untied.get_output_embeddings().weight.shape == (14, 8)
+    assert model_untied.get_output_embeddings().weight is not model_untied.get_input_embeddings().weight
+    yes_id_u = proc_untied.tokenizer.encode("yes", add_special_tokens=False)[0]
+    assert torch.equal(model_untied.get_input_embeddings().weight[yes_id_u], orig_emb_36)
+    assert torch.equal(model_untied.get_output_embeddings().weight[yes_id_u], orig_head_36)
+    assert torch.equal(model_untied.get_output_embeddings().bias[yes_id_u], orig_bias_36)
+
+
+def test_lighton_listwise_reranker_no_nameerror_and_return_logits(tmp_path):
+    dummy_model = nn.Linear(4, 4)
+    dummy_proc = SimpleNamespace()
+    with patch("transformers.AutoProcessor.from_pretrained", return_value=dummy_proc), patch(
+        "transformers.AutoModelForImageTextToText.from_pretrained", return_value=dummy_model
+    ):
+        reranker = LightOnListwiseReranker.from_pretrained("dummy/lighton", device="cpu", window_size=3, stride=1)
+    assert isinstance(reranker, LightOnListwiseReranker)
+
+    # Create tiny test images
+    img_paths = []
+    for i in range(4):
+        p = tmp_path / f"img_{i}.jpg"
+        Image.new("RGB", (8, 8), color=(i * 50, 10, 10)).save(p)
+        img_paths.append(p)
+
+    # Single candidate edge case
+    assert reranker.score_candidates([img_paths[0]], "test", [img_paths[1]], return_logits=False) == [0.5]
+    assert reranker.score_candidates([img_paths[0]], "test", [img_paths[1]], return_logits=True) == [0.0]
+
+    # Multi-candidate return_logits=True matches torch.logit(prob)
+    reranker._rank_window = lambda refs, inst, cands: list(reversed(range(len(cands))))
+    probs = reranker.score_candidates([img_paths[0]], "test", img_paths[1:], return_logits=False)
+    logits = reranker.score_candidates([img_paths[0]], "test", img_paths[1:], return_logits=True)
+    assert len(probs) == len(logits) == 3
+    for p, l in zip(probs, logits):
+        assert math.isclose(l, float(torch.logit(torch.tensor(p))), abs_tol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# 3. CLI defaults, label_multi_images=True, and failed-image masking
+# ---------------------------------------------------------------------------
+
+
+def _extract_argparse_defaults(script_path: Path) -> dict[str, object]:
+    tree = ast.parse(script_path.read_text(encoding="utf-8"))
+    defaults: dict[str, object] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument":
+            if not node.args or not isinstance(node.args[0], ast.Constant):
+                continue
+            flag = str(node.args[0].value)
+            for kw in node.keywords:
+                if kw.arg == "default":
+                    try:
+                        defaults[flag] = ast.literal_eval(kw.value)
+                    except Exception:
+                        defaults[flag] = ast.unparse(kw.value)
+    return defaults
+
+
+def test_cli_defaults_and_label_multi_images():
+    cirr_defaults = _extract_argparse_defaults(REPO_ROOT / "training" / "predict_cirr_public.py")
+    assert cirr_defaults["--fusion-mode"] == "temp_softmax"
+    assert cirr_defaults["--t1"] == 0.12
+    assert cirr_defaults["--t2"] == 5.0
+    assert cirr_defaults["--prune-vocab"] == 25000
+
+    pp_s2_defaults = _extract_argparse_defaults(REPO_ROOT / "training" / "rerank_pinpoint_private_s2.py")
+    assert pp_s2_defaults["--fusion-mode"] == "temp_softmax"
+    assert pp_s2_defaults["--t1"] == 0.12
+    assert pp_s2_defaults["--t2"] == 5.0
+    assert pp_s2_defaults["--prune-vocab"] == 25000
+
+    s2_train_defaults = _extract_argparse_defaults(REPO_ROOT / "training" / "train_stage2_qwen3_lce.py")
+    assert s2_train_defaults["--loss-mode"] == "public_list"
+    assert s2_train_defaults["--prune-vocab"] == 25000
+    assert s2_train_defaults["--slate-size"] == 10
+    assert s2_train_defaults["--top-c"] == 50
+
+    s1_train_defaults = _extract_argparse_defaults(REPO_ROOT / "training" / "train_stage1_qwen3.py")
+    assert s1_train_defaults["--max-pixels"] == "448 * 448"
+
+    # Verify label_multi_images=True is enabled in both PinPoint private S1 and S2
+    s1_src = (REPO_ROOT / "training" / "encode_pinpoint_private_s1.py").read_text(encoding="utf-8")
+    s2_src = (REPO_ROOT / "training" / "rerank_pinpoint_private_s2.py").read_text(encoding="utf-8")
+    assert "label_multi_images=True" in s1_src
+    assert "label_multi_images=True" in s2_src
+
+
+def test_pinpoint_failed_image_masking_and_no_dummy_jpeg(tmp_path):
+    # 1. _download_one fails cleanly without writing a 64x64 dummy gray JPEG
+    out_p = tmp_path / "bad.jpg"
+    with patch("urllib.request.urlopen", side_effect=OSError("HTTP 404")):
+        img_id, ok = _download_one(("img_bad", "http://example.invalid/bad.jpg", out_p))
+    assert img_id == "img_bad" and ok is False
+    assert not out_p.exists()
+
+    # 2. _compute_s1_top_k masks both explicit failed_g and zero-norm gallery embeddings with -1e9
+    g_ids = ["g_ok1", "g_ref", "g_failed", "g_zero", "g_ok2"]
+    g_emb = torch.tensor(
+        [
+            [1.0, 0.0, 0.0, 0.0],  # g_ok1 (matches query)
+            [1.0, 0.0, 0.0, 0.0],  # g_ref (reference -> masked)
+            [1.0, 0.0, 0.0, 0.0],  # g_failed (in failed_g -> masked)
+            [0.0, 0.0, 0.0, 0.0],  # g_zero (zero norm -> masked)
+            [0.2, 0.9, 0.0, 0.0],  # g_ok2 (valid)
+        ],
+        dtype=torch.float32,
+    )
+    q_emb = torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float32)
+    queries = [Query(query_id="q0", reference_ids=("g_ref",), instruction="find match")]
+    preds, scores = _compute_s1_top_k(queries, q_emb, g_ids, g_emb, failed_g={"g_failed"}, k=5, device="cpu")
+    assert preds["q0"][:2] == ["g_ok1", "g_ok2"]
+    assert set(preds["q0"][2:]) == {"g_ref", "g_failed", "g_zero"}
+    assert all(sc <= -1e8 for sc in scores["q0"][2:])
+
+    # 3. Fusion masking pushes failed S2 candidate to bottom
+    fused = fuse_and_rerank(
+        ["c_fail", "c_good1", "c_good2"],
+        [-1e9, 0.6, 0.8],
+        [-1e9, 2.0, 1.0],
+        alpha=0.15,
+        fusion_mode="temp_softmax",
+        t1=0.12,
+        t2=5.0,
+        scores_are_logits=True,
+    )
+    assert fused[-1] == "c_fail"
+
+
+# ---------------------------------------------------------------------------
+# 4. training.stage2_public_loss & training.train_stage2_qwen3_lce
+# ---------------------------------------------------------------------------
+
+
+def test_public_list_loss_unknown_mask_zero_grad_and_kd():
+    logits = torch.tensor([[2.0, -1.0, 0.5, 99.0, -99.0]], requires_grad=True)
+    labels = torch.tensor([[1, 0, 0, -1, -1]])
+    loss, parts = public_list_loss(logits, labels)
+    loss.backward()
+    assert torch.isfinite(loss)
+    # Unknown (-1) slots must have exact 0.0 gradient
+    assert logits.grad[0, 3].item() == 0.0
+    assert logits.grad[0, 4].item() == 0.0
+    assert logits.grad[0, 0].item() < 0.0  # positive wants higher logit
+
+    # Changing unknown logits must not change loss value at all
+    logits2 = torch.tensor([[2.0, -1.0, 0.5, -1234.0, 5678.0]], requires_grad=True)
+    loss2, _ = public_list_loss(logits2, labels)
+    assert torch.allclose(loss.detach(), loss2.detach(), atol=1e-7)
+
+    # Gated teacher KD: gate opens when min(t_pos) - max(t_neg) >= teacher_gate_margin
+    cfg_kd = LossConfig(distill=0.5, teacher_gate_margin=0.5)
+    t_good = torch.tensor([[3.0, 0.0, 1.0, 50.0, -50.0]])  # gap = 3 - 1 = 2 >= 0.5
+    t_bad = torch.tensor([[0.5, 1.0, 0.0, 50.0, -50.0]])   # gap = 0.5 - 1 = -0.5 < 0.5
+    _, parts_good = public_list_loss(logits.detach().requires_grad_(True), labels, teacher_logits=t_good, cfg=cfg_kd)
+    _, parts_bad = public_list_loss(logits.detach().requires_grad_(True), labels, teacher_logits=t_bad, cfg=cfg_kd)
+    assert parts_good["gate_fraction"].item() == 1.0
+    assert parts_bad["gate_fraction"].item() == 0.0
+    assert parts_bad["distill"].item() == 0.0
+
+    # align_teacher_logits joins by ID
+    aligned = align_teacher_logits(["b", "a"], ["a", "c", "b"], [1.5, 9.9, -2.0])
+    assert aligned == [-2.0, 1.5]
+
+
+def test_grad_cache_public_step_dropout_parity():
+    torch.manual_seed(123)
+    xs = torch.randn(10, 16)
+    labels = [1, 0, 0, -1, 0, 1, 0, -1, 0, 0]
+
+    def make_net():
+        return nn.Sequential(nn.Linear(16, 16), nn.Dropout(0.3), nn.ReLU(), nn.Linear(16, 1))
+
+    net_direct = make_net()
+    net_cache = make_net()
+    net_cache.load_state_dict(net_direct.state_dict())
+    net_direct.train()
+    net_cache.train()
+
+    # Single-pass reference chunked identically to GradCache so RNG draw order matches
+    torch.manual_seed(777)
+    scores_list = []
+    for i in range(0, 10, 2):
+        scores_list.append(net_direct(xs[i : i + 2]).squeeze(-1))
+    s_direct = torch.cat(scores_list, dim=0)
+    loss_direct, _ = public_list_loss(s_direct[None, :], torch.tensor([labels]))
+    loss_direct.backward()
+
+    # Two-pass GradCache with RNG replay
+    torch.manual_seed(777)
+    loss_cache, _ = grad_cache_public_step(
+        lambda idxs: net_cache(xs[idxs]).squeeze(-1),
+        list(range(10)),
+        labels,
+        micro_batch=2,
+        device="cpu",
+    )
+
+    assert torch.allclose(loss_direct.detach(), loss_cache, atol=1e-6)
+    max_diff = 0.0
+    for p1, p2 in zip(net_direct.parameters(), net_cache.parameters()):
+        diff = (p1.grad - p2.grad).abs().max().item()
+        max_diff = max(max_diff, diff)
+    assert max_diff < 1e-5, f"GradCache public step dropout grad mismatch: max_diff={max_diff}"
+
+
+def test_sample_clean_cirr_group_k10_strict_ref_exclusion_and_labels():
+    q = SimpleNamespace(
+        positive_ids=["pos1"],
+        reference_ids=["ref1", "ref2"],
+        subset_ids=["ref1", "pos1", "sub1", "sub2"],
+    )
+    # Include ref1/ref2 in mined_cands and gallery too to verify strict exclusion
+    mined = ["ref1", "pos1"] + [f"top{i}" for i in range(1, 11)] + [f"mid{i}" for i in range(11, 51)] + ["ref2", "tail51"]
+    gallery = ["ref1", "ref2", "pos1"] + [f"g{i}" for i in range(30)]
+
+    # Default K=10 slate with return_labels=True
+    cids, labels = sample_clean_cirr_group(
+        q, mined, gallery, slate_size=10, rng=random.Random(42), return_labels=True, unverified_mined_as_unknown=False
+    )
+    assert len(cids) == 10 and len(labels) == 10
+    assert len(set(cids)) == 10
+    assert "ref1" not in cids and "ref2" not in cids
+    assert "pos1" in cids
+    assert labels[cids.index("pos1")] == 1
+    assert sum(1 for l in labels if l == 0) == 9
+    # Must draw from S1 Top 1-10 and S1 Top 11-50 as well as subset_ids
+    assert any(c.startswith("top") for c in cids)
+    assert any(c.startswith("mid") for c in cids)
+    assert any(c.startswith("sub") for c in cids)
+
+    # unverified_mined_as_unknown=True marks subset_ids as 0 and unverified mined as -1
+    cids_u, labels_u = sample_clean_cirr_group(
+        q, mined, gallery, slate_size=10, rng=random.Random(42), return_labels=True, unverified_mined_as_unknown=True
+    )
+    for c, l in zip(cids_u, labels_u):
+        if c == "pos1":
+            assert l == 1
+        elif c in {"sub1", "sub2"}:
+            assert l == 0
+        else:
+            assert l == -1
+
+    # Also test build_public_slate directly
+    slate = build_public_slate(
+        dataset="cirr",
+        split="train",
+        positive_ids=["pos1"],
+        negative_ids=["sub1", "sub2", "top1", "top2", "mid11", "mid12", "tail51", "other1", "other2", "ref1"],
+        ref_ids=["ref1"],
+        group_order=["sub1", "sub2"],
+        s1_order=[f"top{i}" for i in range(1, 11)] + [f"mid{i}" for i in range(11, 51)] + ["tail51"],
+        k=10,
+        seed=0,
+    )
+    assert len(slate.ids) == 10
+    assert "ref1" not in slate.ids
+    assert "hard1_10" in slate.origins and "mid11_50" in slate.origins
+
+
+# ---------------------------------------------------------------------------
+# 5. training.train_stage1_qwen3
+# ---------------------------------------------------------------------------
+
+
+def test_stage1_grad_cache_step_dropout_parity_and_scaler():
+    torch.manual_seed(42)
+    q_x = torch.randn(4, 12)
+    t_x = torch.randn(6, 12)
+    pos_mask = torch.zeros((4, 6), dtype=torch.bool)
+    for i in range(4):
+        pos_mask[i, i] = True
+
+    def make_enc():
+        return nn.Sequential(nn.Linear(12, 16), nn.Dropout(0.3), nn.ReLU(), nn.Linear(16, 8))
+
+    enc_direct = make_enc()
+    enc_cache = make_enc()
+    enc_cache.load_state_dict(enc_direct.state_dict())
+    enc_direct.train()
+    enc_cache.train()
+
+    # Single-pass reference matching chunk draw order
+    torch.manual_seed(999)
+    q_out = torch.cat([enc_direct(q_x[i : i + 2]) for i in range(0, 4, 2)], dim=0)
+    t_out = torch.cat([enc_direct(t_x[i : i + 2]) for i in range(0, 6, 2)], dim=0)
+    loss_direct = fp32_infonce_loss(q_out, t_out, pos_mask, temperature=0.07)
+    loss_direct.backward()
+
+    # GradCache step with RNG replay
+    torch.manual_seed(999)
+    loss_cache = grad_cache_step(
+        lambda idxs: enc_cache(q_x[idxs]),
+        lambda idxs: enc_cache(t_x[idxs]),
+        list(range(4)),
+        list(range(6)),
+        pos_mask,
+        temperature=0.07,
+        micro_batch=2,
+    )
+
+    assert math.isclose(loss_direct.item(), loss_cache, abs_tol=1e-6)
+    max_diff = max(
+        (p1.grad - p2.grad).abs().max().item()
+        for p1, p2 in zip(enc_direct.parameters(), enc_cache.parameters())
+    )
+    assert max_diff < 1e-5, f"Stage 1 GradCache dropout grad mismatch: max_diff={max_diff}"
+
+    # Verify GradScaler wiring scales gradients by scale factor
+    enc_scaled = make_enc()
+    enc_scaled.load_state_dict(enc_direct.state_dict())
+    enc_scaled.train()
+
+    class MockScaler:
+        def scale(self, x):
+            return x * 64.0
+
+    torch.manual_seed(999)
+    grad_cache_step(
+        lambda idxs: enc_scaled(q_x[idxs]),
+        lambda idxs: enc_scaled(t_x[idxs]),
+        list(range(4)),
+        list(range(6)),
+        pos_mask,
+        temperature=0.07,
+        micro_batch=2,
+        grad_scaler=MockScaler(),
+    )
+    for p_ref, p_sc in zip(enc_direct.parameters(), enc_scaled.parameters()):
+        assert torch.allclose(p_sc.grad, p_ref.grad * 64.0, atol=1e-4)
+
+
+def test_stage1_all_gather_single_process_passthrough_and_max_pixels():
+    x = torch.randn(3, 8, requires_grad=True)
+    y = all_gather_with_grad(x)
+    assert y is x
+    y.sum().backward()
+    assert torch.allclose(x.grad, torch.ones_like(x))
+
+    # Verify max_pixels enforcement code is present in train_stage1_qwen3.main
+    src = inspect.getsource(__import__("training.train_stage1_qwen3", fromlist=["main"]).main)
+    assert "img_proc.max_pixels = args.max_pixels" in src
+    assert 'img_proc.size["longest_edge"] = args.max_pixels' in src
+    assert 'torch.amp.GradScaler("cuda", enabled=(dtype == torch.float16))' in src

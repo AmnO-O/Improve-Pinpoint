@@ -21,7 +21,12 @@ from training.datasets import Query
 def _download_one(args):
     img_id, url, out_path = args
     if out_path.is_file() and out_path.stat().st_size > 0:
-        return img_id, True
+        try:
+            with Image.open(out_path) as im:
+                im.verify()
+            return img_id, True
+        except Exception:
+            out_path.unlink(missing_ok=True)
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     for _ in range(2):
         try:
@@ -32,7 +37,7 @@ def _download_one(args):
             return img_id, True
         except Exception:
             time.sleep(0.2)
-    Image.new("RGB", (64, 64), (128, 128, 128)).save(out_path, format="JPEG")
+    out_path.unlink(missing_ok=True)
     return img_id, False
 
 
@@ -57,7 +62,7 @@ def _worker(rank: int, world_size: int, model_name: str, lora_adapter: str | Non
         qcfg.name, device=device, embed_dim=qcfg.embed_dim,
         query_instruction=qcfg.query_instruction, gallery_instruction=qcfg.gallery_instruction,
         use_system_prompt=qcfg.use_system_prompt, add_generation_prompt=qcfg.add_generation_prompt,
-        lora_adapter=lora_adapter,
+        lora_adapter=lora_adapter, label_multi_images=True,
     )
 
     out_p = Path(out_dir)
@@ -72,7 +77,15 @@ def _worker(rank: int, world_size: int, model_name: str, lora_adapter: str | Non
         ref_paths, ref_failed = download_batch([(r, ref_url_map[r]) for r in needed_refs], ref_dir)
         print(f"[rank {rank}] Downloaded {len(needed_refs)} refs (failed={len(ref_failed)}), encoding {len(sub_q)} queries...", flush=True)
         t0 = time.perf_counter()
-        q_emb = retriever.encode_queries(sub_q, ref_paths, batch_size=batch_size).to(torch.float16)
+        clean_q = [
+            Query(
+                query_id=q.query_id,
+                reference_ids=tuple(r for r in q.reference_ids if r not in ref_failed and ref_paths[r].is_file()),
+                instruction=q.instruction,
+            )
+            for q in sub_q
+        ]
+        q_emb = retriever.encode_queries(clean_q, ref_paths, batch_size=batch_size).to(torch.float16)
         q_indices = list(range(rank, len(queries), world_size))
         print(f"[rank {rank}] Encoded {len(sub_q)} queries in {time.perf_counter()-t0:.1f}s", flush=True)
         shutil.rmtree(ref_dir, ignore_errors=True)
@@ -86,11 +99,13 @@ def _worker(rank: int, world_size: int, model_name: str, lora_adapter: str | Non
         path_map, failed = download_batch(chunk, cdir)
         failed_g.extend(sorted(failed))
         c_ids = [img_id for img_id, _ in chunk]
-        c_emb = retriever.encode_gallery_paths([path_map[i] for i in c_ids], batch_size=batch_size).to(torch.float16)
-        if failed:
-            for idx, img_id in enumerate(c_ids):
-                if img_id in failed:
-                    c_emb[idx].zero_()
+        ok_pos = [idx for idx, img_id in enumerate(c_ids) if img_id not in failed and path_map[img_id].is_file()]
+        c_emb = torch.zeros((len(c_ids), qcfg.embed_dim), dtype=torch.float16)
+        if ok_pos:
+            ok_emb = retriever.encode_gallery_paths(
+                [path_map[c_ids[idx]] for idx in ok_pos], batch_size=batch_size
+            ).to(torch.float16)
+            c_emb[ok_pos] = ok_emb
         g_ids.extend(c_ids)
         g_chunks.append(c_emb)
         shutil.rmtree(cdir, ignore_errors=True)

@@ -628,7 +628,7 @@ def test_stage2_pointwise_bce_and_skip_top_k():
 
     q_cirr = SimpleNamespace(positive_ids=["pos"], reference_ids=["ref"], subset_ids=["s1", "s2", "s3", "s4"])
     cg = sample_clean_cirr_group(q_cirr, [], ["g0", "g1", "g2"], num_negatives=5, rng=random.Random(0))
-    assert len(cg) == 6 and cg[0] == "pos" and "ref" in cg[1:] and sum(1 for x in cg[1:] if x in {"s1", "s2", "s3", "s4"}) == 3
+    assert len(cg) == 6 and cg[0] == "pos" and "ref" not in cg and sum(1 for x in cg[1:] if x in {"s1", "s2", "s3", "s4"}) == 4
 
     import pytest
     with pytest.raises(ValueError, match="load_in_4bit"):

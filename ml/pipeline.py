@@ -81,27 +81,53 @@ def _zscore(values):
     return ((t - mean) / std).tolist()
 
 
+def _temp_softmax(values, temp: float):
+    if not values:
+        return []
+    if temp <= 0.0:
+        raise ValueError("temperature must be positive")
+    t = torch.tensor(values, dtype=torch.float32) / float(temp)
+    t = t - t.max()
+    return torch.softmax(t, dim=0).tolist()
+
+
 def fuse_and_rerank(
     candidate_ids,
     stage1_scores,
-    rerank_probs,
+    rerank_probs=None,
     alpha: float = 0.5,
     tail_ids=(),
     fusion_weights=None,
+    fusion_mode: str = "z_logit",
+    t1: float = 0.12,
+    t2: float = 5.0,
+    scores_are_logits: bool = False,
+    rerank_logits=None,
 ):
-    """Stage 3 Score Fusion: 5-feature linear weights or alpha * z(s1) + (1 - alpha) * z(logit(p_rerank))."""
+    """Stage 3 Score Fusion: 5-feature linear weights, temp_softmax, or z_logit (default)."""
     if not (0.0 <= alpha <= 1.0):
         raise ValueError("alpha must be in [0, 1]")
-    if len(candidate_ids) != len(stage1_scores) or len(candidate_ids) != len(rerank_probs):
-        raise ValueError("candidate_ids, stage1_scores, and rerank_probs must match in length")
+    if len(candidate_ids) != len(stage1_scores):
+        raise ValueError("candidate_ids and stage1_scores must match in length")
 
-    eps = 1e-6
-    logits = [float(torch.logit(torch.tensor(min(1.0 - eps, max(eps, float(p)))))) for p in rerank_probs]
-    z1 = _zscore(stage1_scores)
-    z2 = _zscore(logits)
+    if rerank_logits is not None:
+        if len(candidate_ids) != len(rerank_logits):
+            raise ValueError("candidate_ids and rerank_logits must match in length")
+        logits = [float(x) for x in rerank_logits]
+    else:
+        if rerank_probs is None or len(candidate_ids) != len(rerank_probs):
+            raise ValueError("candidate_ids, stage1_scores, and rerank_probs must match in length")
+        if scores_are_logits:
+            logits = [float(x) for x in rerank_probs]
+        else:
+            eps = 1e-6
+            logits = [float(torch.logit(torch.tensor(min(1.0 - eps, max(eps, float(p)))))) for p in rerank_probs]
+
     if fusion_weights is not None:
         if len(fusion_weights) != 5:
             raise ValueError("fusion_weights must have 5 floats: [w_z1, w_z2, w_rrf_s1, w_raw_s1, w_raw_s2_logit]")
+        z1 = _zscore(stage1_scores)
+        z2 = _zscore(logits)
         w_z1, w_z2, w_rrf, w_s1, w_s2 = [float(w) for w in fusion_weights]
         order_s1 = sorted(range(len(stage1_scores)), key=lambda i: (-float(stage1_scores[i]), i))
         rrf = [0.0] * len(stage1_scores)
@@ -111,8 +137,16 @@ def fuse_and_rerank(
             w_z1 * a + w_z2 * b + w_rrf * r + w_s1 * float(s1) + w_s2 * l2
             for a, b, r, s1, l2 in zip(z1, z2, rrf, stage1_scores, logits)
         ]
-    else:
+    elif fusion_mode == "temp_softmax":
+        p1 = _temp_softmax(stage1_scores, t1)
+        p2 = _temp_softmax(logits, t2)
+        fused = [alpha * a + (1.0 - alpha) * b for a, b in zip(p1, p2)]
+    elif fusion_mode == "z_logit":
+        z1 = _zscore(stage1_scores)
+        z2 = _zscore(logits)
         fused = [alpha * a + (1.0 - alpha) * b for a, b in zip(z1, z2)]
+    else:
+        raise ValueError(f"Unsupported fusion_mode: {fusion_mode!r}")
 
     reranked = [cid for _, cid in sorted(zip(fused, candidate_ids), key=lambda x: (-x[0], x[1]))]
     seen = set(reranked)

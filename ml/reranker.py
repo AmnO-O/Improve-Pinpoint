@@ -200,8 +200,6 @@ class LightOnListwiseReranker(nn.Module):
         from transformers import AutoModelForImageTextToText, AutoProcessor
 
         target_device = torch.device(device)
-        if load_in_4bit and (lora_path or prune_vocab or target_device.type != "cuda"):
-            raise ValueError("load_in_4bit requires CUDA and cannot be combined with lora_path or prune_vocab")
         dtype = torch.float16 if target_device.type == "cuda" else torch.float32
         try:
             processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True, max_pixels=max_pixels)
@@ -253,12 +251,19 @@ class LightOnListwiseReranker(nn.Module):
         return parse_listwise_ranking(text, len(cand_imgs))
 
     @torch.inference_mode()
-    def score_candidates(self, ref_paths, instruction_text: str, candidate_paths, batch_size: int = 1) -> list[float]:
-        """Run bottom-to-top sliding-window listwise reranking and return scores in (0, 1)."""
+    def score_candidates(
+        self,
+        ref_paths,
+        instruction_text: str,
+        candidate_paths,
+        batch_size: int = 1,
+        return_logits: bool = False,
+    ) -> list[float]:
+        """Run bottom-to-top sliding-window listwise reranking and return scores in (0, 1) (or logits)."""
         self.eval()
         n = len(candidate_paths)
         if n <= 1:
-            return [0.5] * n
+            return [0.0 if return_logits else 0.5] * n
 
         ref_imgs = []
         for p in ref_paths:
@@ -283,7 +288,8 @@ class LightOnListwiseReranker(nn.Module):
 
         scores = [0.0] * n
         for rank, orig_idx in enumerate(order):
-            scores[orig_idx] = 1.0 - (rank + 1) / (n + 1)
+            p = 1.0 - (rank + 1) / (n + 1)
+            scores[orig_idx] = float(torch.logit(torch.tensor(p))) if return_logits else p
         return scores
 
 
@@ -328,11 +334,21 @@ def prune_qwen_reranker_vocab(model, processor, keep_bpe_tokens: int = 20000):
     if hasattr(tokenizer, "_tokenizer"):
         tokenizer._tokenizer = new_backend
 
-    # Slice input embeddings & output lm_head (keeping tie_word_embeddings if tied)
+    # Slice input embeddings & output lm_head (tie only if weights actually share storage)
     old_embed = model.get_input_embeddings()
+    old_head = model.get_output_embeddings()
     keep_idx = torch.tensor(kept_ids, dtype=torch.long, device=old_embed.weight.device)
     new_vocab_size = len(kept_ids)
-    tied = bool(getattr(model.config, "tie_word_embeddings", False))
+    weights_tied = (
+        old_head is not None
+        and (
+            old_head.weight is old_embed.weight
+            or (
+                old_head.weight.data_ptr() == old_embed.weight.data_ptr()
+                and old_head.weight.shape == old_embed.weight.shape
+            )
+        )
+    )
     new_embed = nn.Embedding(
         new_vocab_size, old_embed.embedding_dim, dtype=old_embed.weight.dtype, device=old_embed.weight.device
     )
@@ -340,28 +356,20 @@ def prune_qwen_reranker_vocab(model, processor, keep_bpe_tokens: int = 20000):
         new_embed.weight.copy_(old_embed.weight[keep_idx])
     model.set_input_embeddings(new_embed)
 
-    old_head = model.get_output_embeddings()
     if old_head is not None:
-        if tied:
-            new_head = nn.Linear(
-                old_head.in_features, new_vocab_size, bias=(old_head.bias is not None),
-                dtype=old_head.weight.dtype, device=old_head.weight.device,
-            )
+        new_head = nn.Linear(
+            old_head.in_features, new_vocab_size, bias=(old_head.bias is not None),
+            dtype=old_head.weight.dtype, device=old_head.weight.device,
+        )
+        if weights_tied:
             new_head.weight = new_embed.weight
-            if old_head.bias is not None:
-                with torch.no_grad():
-                    new_head.bias.copy_(old_head.bias[keep_idx])
-            model.set_output_embeddings(new_head)
         else:
-            new_head = nn.Linear(
-                old_head.in_features, new_vocab_size, bias=(old_head.bias is not None),
-                dtype=old_head.weight.dtype, device=old_head.weight.device,
-            )
             with torch.no_grad():
                 new_head.weight.copy_(old_head.weight[keep_idx])
-                if old_head.bias is not None:
-                    new_head.bias.copy_(old_head.bias[keep_idx])
-            model.set_output_embeddings(new_head)
+        if old_head.bias is not None:
+            with torch.no_grad():
+                new_head.bias.copy_(old_head.bias[keep_idx])
+        model.set_output_embeddings(new_head)
 
     # Remap special token IDs and vocab_size across model configs
     cfgs = [model.config]
@@ -384,6 +392,9 @@ def prune_qwen_reranker_vocab(model, processor, keep_bpe_tokens: int = 20000):
             elif isinstance(val, list):
                 setattr(cfg, attr, [old_to_new[v] for v in val if v in old_to_new])
     return new_vocab_size
+
+
+prune_vocab_for_4b = prune_qwen_reranker_vocab
 
 
 def load_stage2_reranker(

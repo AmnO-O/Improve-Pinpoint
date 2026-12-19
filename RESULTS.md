@@ -338,6 +338,18 @@
 
 - **Takeaway**: Pairing `core-emb-2b + LoRA` Stage 1 with `600`-step `combo` Stage 2 set a new best CIRR-Public `overall_score = 0.742192` (`+0.005445` over Phase 6c's `0.736747`), with pure S2 `R@1` rising `+1.75%` (`0.54150 -> 0.55896`).
 
+### Phase 6f: `combo step=800` + `temp_softmax` Free-Win Fusion (`4,181`q CIRR-Public)
+- **Stage 2 (`ieltsmater/improve-pinpoint-stage2-core-combo-800` + `ieltsmater/improve-pinpoint-cirr-s2-800-top50`)**: `Alibaba-NLP/core-reranker-2b` trained `800` steps (`--balance-classes`, `--save-every 400`, `training_state.pt` saved).
+- **Fusion Upgrade (0 GPU)**: Replaced per-query `z_logit` fusion with temperature-scaled softmax fusion `a * softmax(s1/T1) + (1-a) * softmax(logit(p)/T2)` (`a=0.15, T1=0.12, T2=5.0`). Official CIRR-Public matched local CPU computation to 6 decimal places:
+
+| Configuration (`4,181`q CIRR-Public) | `R@1 / mAP@1` | `R@5` | `mAP@5` | `R@10` | `mAP@10` | `R@25` | `mAP@25` | `R@50` | `mAP@50` | `overall_score` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `combo step=600` (`z_logit`, `α=0.40`) | `0.596986` | `0.858407` | `0.699916` | `0.920832` | `0.708346` | `0.962688` | `0.711085` | `0.974647` | `0.711450` | `0.742192` |
+| `combo step=800` (`z_logit`, `α=0.30`) | `0.597943` | `0.861756` | `0.701391` | **`0.922985`** | `0.709602` | **`0.963167`** | `0.712249` | `0.974647` | `0.712604` | `0.743498` |
+| **`combo step=800` (`temp_softmax`, `α=0.15, T1=0.12, T2=5.0`)** *(Official)* | **`0.603205`** | **`0.863908`** | **`0.704987`** | `0.922507` | **`0.712873`** | `0.962210` | **`0.715550`** | **`0.974647`** | **`0.715942`** | **`0.746603`** |
+
+- **Takeaway**: Switching fusion to `temp_softmax` recovered **+22 Top-1 hits** (`+0.53 pp` R@1, `+0.33 pp` mAP@10, `+0.003105` overall) with 0 GPU cost. Local CPU verification passed `10/10 py_compile` and `28/28 pytest` for Bước 0 (`temp_softmax`, `Pruned-25k <= 4.0B`, `label_multi_images=True`, failed-image masking), Phase A (`public_list` without `Gated KL`, K=10 S1 Top 1–50 slate), and Phase B (Stage 1 DDP/`all_gather_with_grad`, `GradScaler`, `fork_rng`, `--max-pixels`).
+
 ---
 
 ## Phase 7: PinPoint Private Test (`7,635` queries × `109,600` gallery images)

@@ -14,11 +14,19 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.nn.utils import clip_grad_norm_
 
 from ml.config import Qwen3ModelConfig, RerankerConfig
-from ml.reranker import DEFAULT_INSTRUCT, DEFAULT_SYSTEM_PROMPT, Qwen3VLReranker
+from ml.reranker import DEFAULT_INSTRUCT, DEFAULT_SYSTEM_PROMPT, Qwen3VLReranker, prune_qwen_reranker_vocab
 from ml.retriever import Qwen3VLRetriever, VectorSearch
 from training.datasets.cirr import load_cirr, split_cirr_train_dev
 from training.evaluate import evaluate_predictions
 from training.predict_cirr_public import _stage1_worker
+from training.stage2_public_loss import (
+    LossConfig,
+    Slate,
+    align_teacher_logits,
+    build_public_slate,
+    grad_cache_public_step,
+    public_list_loss,
+)
 from training.train_stage1 import make_warmup_cosine_scheduler, seed_everything
 from training.train_stage2_lighton import apply_causal_lora
 
@@ -88,35 +96,92 @@ def sample_clean_cirr_group(
     query,
     mined_cands: list[str],
     all_gallery_ids: list[str],
-    num_negatives: int = 5,
+    num_negatives: int | None = None,
     rng=None,
-    skip_top_k: int = 10,
+    skip_top_k: int = 0,
+    slate_size: int = 10,
+    return_labels: bool = False,
+    uncertain_ids: tuple[str, ...] | list[str] | set[str] = (),
+    unverified_mined_as_unknown: bool = False,
 ):
-    """Build [pos, up to 3 CIRR img_set negatives, reference_image, 1 Stage-1 hard[skip_top_k:] or random]."""
+    """Build a K-slot CIRR slate strictly excluding `ref_ids` and mixing img_set + S1 Top 1-10 & 11-50.
+
+    - Positives (`query.positive_ids`, excluding `ref_ids`) receive label `1`.
+    - Reference images (`query.reference_ids`) are strictly excluded (never used as negatives).
+    - Negatives are drawn round-robin from `img_set` (`subset_ids`), S1 Top 1-10 (`mined_cands[skip_top_k:10]`),
+      S1 Top 11-50 (`mined_cands[max(10, skip_top_k):50]`), and S1 Top 51+ (`mined_cands[max(50, skip_top_k):]`),
+      with random gallery fallback if needed to reach `slate_size`.
+    - When `return_labels=True`, returns `(cand_ids, labels)` shuffled deterministically where verified
+      `img_set`/`negative_ids` negatives have label `0`, positives have label `1`, and unverified mined
+      candidates have label `-1` if `unverified_mined_as_unknown=True` (provided >=1 verified negative exists)
+      else `0`. When `return_labels=False`, returns `[pos_id, neg_1, ...]` with positive at index 0.
+    """
     rng = rng or random
-    pos_id = query.positive_ids[0]
-    ref_ids = [r for r in query.reference_ids if r != pos_id]
-    ref_set = set(ref_ids)
+    ref_set = set(query.reference_ids)
+    pos_ids = [p for p in dict.fromkeys(query.positive_ids) if p not in ref_set]
+    if not pos_ids:
+        pos_ids = [query.positive_ids[0]]
+    pos_set = set(pos_ids)
+    unc_set = set(uncertain_ids) | set(getattr(query, "uncertain_ids", ()) or ())
 
-    subset_negs = [c for c in query.subset_ids if c != pos_id and c not in ref_set]
-    rng.shuffle(subset_negs)
-    negs = subset_negs[:min(3, num_negatives)]
-    if ref_ids and len(negs) < num_negatives:
-        negs.append(ref_ids[0])
+    k = (len(pos_ids) + num_negatives) if num_negatives is not None else slate_size
+    k = max(2, int(k))
+    chosen_pos = pos_ids[: k - 1] if return_labels else pos_ids[:1]
+    need_negs = max(1, k - len(chosen_pos))
 
-    mined_negs = [c for c in mined_cands[skip_top_k:] if c != pos_id and c not in ref_set and c not in negs]
-    rng.shuffle(mined_negs)
-    for c in mined_negs:
-        if len(negs) >= num_negatives:
+    subset_negs = [
+        c for c in dict.fromkeys(getattr(query, "subset_ids", ()))
+        if c not in pos_set and c not in ref_set and c not in unc_set
+    ]
+    explicit_negs = [
+        c for c in dict.fromkeys(getattr(query, "negative_ids", ()) or ())
+        if c not in pos_set and c not in ref_set and c not in unc_set
+    ]
+    verified_neg_set = set(subset_negs) | set(explicit_negs)
+
+    ranked = [c for c in dict.fromkeys(mined_cands) if c not in pos_set and c not in ref_set and c not in unc_set]
+    hard1_10 = ranked[skip_top_k:10] if skip_top_k < 10 else []
+    mid11_50 = ranked[max(10, skip_top_k):50] if skip_top_k < 50 else []
+    tail51 = ranked[max(50, skip_top_k):]
+
+    buckets: list[list[str]] = []
+    seen = set(chosen_pos)
+    for pool in (subset_negs, hard1_10, mid11_50, tail51, explicit_negs):
+        fresh = [c for c in pool if c not in seen]
+        seen.update(fresh)
+        rng.shuffle(fresh)
+        buckets.append(fresh)
+
+    negs: list[str] = []
+    while len(negs) < need_negs:
+        before = len(negs)
+        for pool in buckets:
+            if pool:
+                negs.append(pool.pop())
+                if len(negs) == need_negs:
+                    break
+        if before == len(negs):
             break
-        negs.append(c)
 
-    if len(negs) < num_negatives:
-        avail = [c for c in all_gallery_ids if c != pos_id and c not in ref_set and c not in negs]
-        need = min(num_negatives - len(negs), len(avail))
+    if len(negs) < need_negs:
+        used_all = set(chosen_pos) | set(negs) | pos_set | ref_set | unc_set
+        avail = [c for c in all_gallery_ids if c not in used_all]
+        need = min(need_negs - len(negs), len(avail))
         if need > 0:
             negs.extend(rng.sample(avail, need))
-    return [pos_id] + negs[:num_negatives]
+
+    if not return_labels:
+        return chosen_pos + negs[:need_negs]
+
+    has_verified = any(c in verified_neg_set for c in negs[:need_negs])
+    items: list[tuple[str, int]] = [(p, 1) for p in chosen_pos]
+    for c in negs[:need_negs]:
+        if c in verified_neg_set or not (unverified_mined_as_unknown and has_verified):
+            items.append((c, 0))
+        else:
+            items.append((c, -1))
+    rng.shuffle(items)
+    return [cid for cid, _ in items], [lbl for _, lbl in items]
 
 
 def sample_lce_group(
@@ -291,7 +356,8 @@ def main():
     parser.add_argument("--out-dir", default="checkpoints/qwen3_lce")
     parser.add_argument("--dev-size", type=int, default=500)
     parser.add_argument("--mine-max-queries", type=int, default=4000, help="Max CIRR train queries to mine (0 = all)")
-    parser.add_argument("--top-c", type=int, default=20)
+    parser.add_argument("--top-c", type=int, default=50)
+    parser.add_argument("--slate-size", type=int, default=10, help="Total slate size K for public_list / clean CIRR slates")
     parser.add_argument("--num-negatives", type=int, default=7)
     parser.add_argument("--num-random", type=int, default=0, help="Reserve N negatives as random gallery samples")
     parser.add_argument("--micro-batch", type=int, default=2)
@@ -300,13 +366,17 @@ def main():
     parser.add_argument("--lora-r", type=int, default=8)
     parser.add_argument("--lora-alpha", type=int, default=None, help="Defaults to 2*lora_r unless specified (official: 32)")
     parser.add_argument("--official-targets", action="store_true", help="Use official Qwen3-VL-Reranker LoRA targets without o_proj")
-    parser.add_argument("--loss-type", choices=["lce", "pointwise_bce", "combo"], default="lce")
-    parser.add_argument("--clean-cirr-group", action="store_true", help="Sample [pos, 3 img_set, ref_img, 1 hard/random] across all CIRR train queries")
-    parser.add_argument("--skip-top-k", type=int, default=0, help="Skip top-k Stage-1 candidates when mining negatives to avoid CIRR false negatives")
-    parser.add_argument("--teacher-scores", default=None, help="Optional cirr_teacher8b_scores.pt for soft KL+MarginMSE distillation")
-    parser.add_argument("--distill-top-k", type=int, default=8, help="Max candidates per query during distillation (0 = all)")
+    parser.add_argument("--loss-mode", choices=["public_list", "combo", "lce"], default="public_list", help="Stage 2 loss mode (default: public_list without s0 Gated KL)")
+    parser.add_argument("--loss-type", choices=["lce", "pointwise_bce", "combo", "public_list"], default=None, help="Deprecated alias for --loss-mode (overrides --loss-mode if explicitly set)")
+    parser.add_argument("--clean-cirr-group", action="store_true", help="Use sample_clean_cirr_group (enabled automatically for --loss-mode public_list)")
+    parser.add_argument("--unverified-as-unknown", action="store_true", help="Label unverified non-img_set mined candidates as unknown (-1) in public_list_loss")
+    parser.add_argument("--skip-top-k", type=int, default=0, help="Skip top-k Stage-1 candidates when mining negatives (default 0 to include S1 Top 1-10)")
+    parser.add_argument("--teacher-scores", default=None, help="Optional cirr_teacher8b_scores.pt for offline gated KD / distillation")
+    parser.add_argument("--distill-top-k", type=int, default=8, help="Max candidates per query during legacy distillation (0 = all)")
+    parser.add_argument("--distill-weight", type=float, default=0.1, help="Gated teacher KL weight in public_list mode when --teacher-scores is provided")
     parser.add_argument("--distill-temp", type=float, default=2.0)
     parser.add_argument("--distill-mse-weight", type=float, default=0.1)
+    parser.add_argument("--prune-vocab", type=int, default=25000, help="Keep first N BPE tokens + special/yes/no tokens (0 to disable; 25000 -> ~3.995B <= 4.0B)")
     parser.add_argument("--lr", type=float, default=1e-5)
     parser.add_argument("--eval-every", type=int, default=50)
     parser.add_argument("--save-every", type=int, default=0, help="Optional checkpoint interval (steps) independent of eval")
@@ -372,8 +442,6 @@ def main():
         processor = AutoProcessor.from_pretrained(args.model_name, trust_remote_code=True)
     tokenizer = getattr(processor, "tokenizer", processor)
     tokenizer.padding_side = "left"
-    yes_id = tokenizer.encode("yes", add_special_tokens=False)[-1]
-    no_id = tokenizer.encode("no", add_special_tokens=False)[-1]
 
     if world_size > 1 and rank != 0:
         dist.barrier()
@@ -382,6 +450,15 @@ def main():
     ).to(device)
     if world_size > 1 and rank == 0:
         dist.barrier()
+
+    if args.prune_vocab > 0:
+        new_vocab_size = prune_qwen_reranker_vocab(base_model, processor, keep_bpe_tokens=args.prune_vocab)
+        if rank == 0:
+            total_params = sum(p.numel() for p in base_model.parameters())
+            print(f"Pruned Stage 2 vocab to {new_vocab_size} tokens (keep_bpe_tokens={args.prune_vocab}); base params={total_params:,}")
+
+    yes_id = tokenizer.encode("yes", add_special_tokens=False)[-1]
+    no_id = tokenizer.encode("no", add_special_tokens=False)[-1]
     lora_alpha = args.lora_alpha if args.lora_alpha is not None else args.lora_r * 2
     targets = OFFICIAL_QWEN3_LORA_TARGETS if args.official_targets else None
     if args.resume_from:
@@ -408,13 +485,15 @@ def main():
             if rank == 0:
                 print(f"Resumed optimizer/scheduler/scaler from {st_path} at step={start_step}")
 
+    eval_top_c = min(args.top_c, 20)
+    loss_mode = args.loss_type if args.loss_type is not None else args.loss_mode
     prompt_helper = Qwen3VLReranker(raw_model, processor, yes_id, no_id, DEFAULT_SYSTEM_PROMPT, DEFAULT_INSTRUCT)
     zs_metrics, best_hit1, history = {}, 0.0, []
     if rank == 0 and args.eval_every <= args.steps:
-        zs_metrics = evaluate_cirr_dev(raw_model, processor, yes_id, no_id, dev_queries, full_train.gallery, mined_map, top_c=args.top_c)
+        zs_metrics = evaluate_cirr_dev(raw_model, processor, yes_id, no_id, dev_queries, full_train.gallery, mined_map, top_c=eval_top_c)
         best_hit1 = zs_metrics["Hit@1"]
         history.append({"step": 0, **zs_metrics})
-        print(f"[step=0] CIRR-dev Hit@1={best_hit1:.4f} mAP@10={zs_metrics['mAP@10']:.4f} (world_size={world_size})")
+        print(f"[step=0] CIRR-dev Hit@1={best_hit1:.4f} mAP@10={zs_metrics['mAP@10']:.4f} (world_size={world_size}, loss_mode={loss_mode})")
         raw_model.save_pretrained(out_dir / "best_adapter")
         processor.save_pretrained(out_dir / "best_adapter")
     if world_size > 1:
@@ -453,7 +532,21 @@ def main():
         step_loss = 0.0
         for accum_idx in range(local_accum):
             q = rng.choice(rng.choice(query_buckets)) if query_buckets else rng.choice(train_queries)
-            if teacher_logits is not None:
+            cand_labels = None
+            t_scores = None
+            t_aligned = None
+            if loss_mode == "public_list":
+                cand_ids, cand_labels = sample_clean_cirr_group(
+                    q, mined_map.get(q.query_id, []), all_gallery_ids,
+                    slate_size=args.slate_size, rng=rng, skip_top_k=args.skip_top_k,
+                    return_labels=True, unverified_mined_as_unknown=args.unverified_as_unknown,
+                )
+                if teacher_logits is not None and q.query_id in teacher_logits:
+                    try:
+                        t_aligned = align_teacher_logits(cand_ids, teacher_cands[q.query_id], teacher_logits[q.query_id])
+                    except ValueError:
+                        t_aligned = None
+            elif teacher_logits is not None:
                 cand_ids = teacher_cands[q.query_id]
                 raw_t = teacher_logits[q.query_id]
                 if not cand_ids or len(cand_ids) != len(raw_t):
@@ -466,16 +559,15 @@ def main():
             elif args.clean_cirr_group:
                 cand_ids = sample_clean_cirr_group(
                     q, mined_map.get(q.query_id, []), all_gallery_ids,
-                    num_negatives=args.num_negatives, rng=rng, skip_top_k=args.skip_top_k,
+                    slate_size=args.slate_size, rng=rng, skip_top_k=args.skip_top_k,
+                    return_labels=False,
                 )
-                t_scores = None
             else:
                 cand_ids = sample_lce_group(
                     q, mined_map[q.query_id], all_gallery_ids,
                     num_negatives=args.num_negatives, rng=rng, skip_top_k=args.skip_top_k,
                     num_random=args.num_random,
                 )
-                t_scores = None
             ref_imgs = []
             for r in q.reference_ids:
                 with Image.open(full_train.gallery[r]) as im:
@@ -484,30 +576,49 @@ def main():
             prompt_text = processor.apply_chat_template(conv, tokenize=False, add_generation_prompt=True)
             cand_paths = [full_train.gallery[c] for c in cand_ids]
 
-            s0_scores = None
-            if args.loss_type == "combo":
-                with torch.no_grad(), raw_model.disable_adapter():
-                    s0_chunks = [
-                        _score_pair_chunk(raw_model, processor, yes_id, no_id, prompt_text, ref_imgs, cand_paths[i:i + args.micro_batch], device).detach().float()
-                        for i in range(0, len(cand_paths), args.micro_batch)
-                    ]
-                s0_scores = torch.cat(s0_chunks, dim=0)
-
             is_last_accum = accum_idx == local_accum - 1
             sync_fn = (lambda is_last_chunk: nullcontext() if (world_size == 1 or (is_last_accum and is_last_chunk)) else model.no_sync())
-            loss_val = grad_cache_lce_step(
-                lambda chunk: _score_pair_chunk(model, processor, yes_id, no_id, prompt_text, ref_imgs, chunk, device),
-                cand_paths,
-                micro_batch=args.micro_batch,
-                grad_scale=1.0 / local_accum,
-                no_sync_ctx_fn=sync_fn,
-                loss_type=args.loss_type,
-                teacher_scores=t_scores,
-                distill_temp=args.distill_temp,
-                distill_mse_weight=args.distill_mse_weight,
-                grad_scaler=scaler,
-                base_scores=s0_scores,
-            )
+            if loss_mode == "public_list":
+                loss_cfg = LossConfig(
+                    distill=args.distill_weight if t_aligned is not None else 0.0,
+                    temperature=args.distill_temp,
+                )
+                loss_t, _ = grad_cache_public_step(
+                    lambda chunk: _score_pair_chunk(model, processor, yes_id, no_id, prompt_text, ref_imgs, chunk, device),
+                    cand_paths,
+                    cand_labels,
+                    micro_batch=args.micro_batch,
+                    device=device,
+                    cfg=loss_cfg,
+                    teacher=t_aligned,
+                    grad_scale=1.0 / local_accum,
+                    scaler=scaler,
+                    no_sync_ctx=sync_fn,
+                )
+                loss_val = float(loss_t)
+            else:
+                s0_scores = None
+                if loss_mode == "combo":
+                    with torch.no_grad(), raw_model.disable_adapter():
+                        s0_chunks = [
+                            _score_pair_chunk(raw_model, processor, yes_id, no_id, prompt_text, ref_imgs, cand_paths[i:i + args.micro_batch], device).detach().float()
+                            for i in range(0, len(cand_paths), args.micro_batch)
+                        ]
+                    s0_scores = torch.cat(s0_chunks, dim=0)
+
+                loss_val = grad_cache_lce_step(
+                    lambda chunk: _score_pair_chunk(model, processor, yes_id, no_id, prompt_text, ref_imgs, chunk, device),
+                    cand_paths,
+                    micro_batch=args.micro_batch,
+                    grad_scale=1.0 / local_accum,
+                    no_sync_ctx_fn=sync_fn,
+                    loss_type=loss_mode,
+                    teacher_scores=t_scores,
+                    distill_temp=args.distill_temp,
+                    distill_mse_weight=args.distill_mse_weight,
+                    grad_scaler=scaler,
+                    base_scores=s0_scores,
+                )
             step_loss += loss_val / local_accum
 
         scaler.unscale_(optimizer)
@@ -519,7 +630,7 @@ def main():
         running_loss += step_loss
 
         if rank == 0 and step % 10 == 0:
-            print(f"step={step}/{args.steps} {args.loss_type}_loss={running_loss / 10:.4f} lr={scheduler.get_last_lr()[0]:.2e}")
+            print(f"step={step}/{args.steps} {loss_mode}_loss={running_loss / 10:.4f} lr={scheduler.get_last_lr()[0]:.2e}")
             running_loss = 0.0
 
         if args.save_every > 0 and step % args.save_every == 0:
@@ -533,7 +644,7 @@ def main():
 
         if args.eval_every <= args.steps and (step % args.eval_every == 0 or step == args.steps):
             if rank == 0:
-                metrics = evaluate_cirr_dev(raw_model, processor, yes_id, no_id, dev_queries, full_train.gallery, mined_map, top_c=args.top_c)
+                metrics = evaluate_cirr_dev(raw_model, processor, yes_id, no_id, dev_queries, full_train.gallery, mined_map, top_c=eval_top_c)
                 history.append({"step": step, **metrics})
                 print(f"[eval step={step}] CIRR-dev Hit@1={metrics['Hit@1']:.4f} mAP@10={metrics['mAP@10']:.4f} (best={best_hit1:.4f})")
                 if metrics["Hit@1"] >= best_hit1:

@@ -66,15 +66,16 @@ def _rerank_worker(rank: int, world_size: int, rcfg: RerankerConfig, queries: li
         rcfg.name, device=device, system_prompt=rcfg.system_prompt, instruct=rcfg.instruct,
         reranker_lora=rcfg.lora_path, prune_vocab=rcfg.prune_vocab, max_pixels=rcfg.max_pixels,
     )
-    probs = {}
+    logits = {}
     for q in queries[rank::world_size]:
         cids = cand_map[q.query_id][:rcfg.top_c]
-        probs[q.query_id] = reranker.score_candidates(
+        logits[q.query_id] = reranker.score_candidates(
             [gallery[r] for r in q.reference_ids], q.instruction,
             [gallery[c] for c in cids],
-            batch_size=rcfg.batch_size
+            batch_size=rcfg.batch_size,
+            return_logits=True,
         )
-    torch.save({"probs": probs, "params": sum(p.numel() for p in reranker.parameters())}, Path(out_dir) / f"s2_rank_{rank}.pt")
+    torch.save({"logits": logits, "params": sum(p.numel() for p in reranker.parameters())}, Path(out_dir) / f"s2_rank_{rank}.pt")
 
 
 def main():
@@ -90,12 +91,15 @@ def main():
     parser.add_argument("--rerank", action="store_true")
     parser.add_argument("--reranker-model", default=None)
     parser.add_argument("--reranker-lora", default=None)
-    parser.add_argument("--prune-vocab", type=int, default=None, help="Prune Stage 2 BPE vocab to N tokens (e.g. 20000)")
+    parser.add_argument("--prune-vocab", type=int, default=25000, help="Prune Stage 2 BPE vocab to N tokens (0 to disable)")
     parser.add_argument("--top-c", type=int, default=20)
     parser.add_argument("--rerank-batch-size", type=int, default=2)
     parser.add_argument("--max-pixels", type=int, default=448 * 448, help="Max pixels per image in Stage 2 reranker")
     parser.add_argument("--rerank-instruct", default=None, help="Optional custom <Instruct> string for Stage 2 reranker")
     parser.add_argument("--alpha", type=float, default=0.3)
+    parser.add_argument("--fusion-mode", choices=("temp_softmax", "z_logit"), default="temp_softmax")
+    parser.add_argument("--t1", type=float, default=0.12)
+    parser.add_argument("--t2", type=float, default=5.0)
     parser.add_argument("--fusion-weights", default=None, help="Optional 5 comma-separated weights: w_z1,w_z2,w_rrf_s1,w_raw_s1,w_raw_s2_logit")
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
@@ -179,9 +183,10 @@ def main():
     s1_metrics = evaluate_predictions(predictions, data.queries, ks=(1, 5, 10, 25, 50)) if args.cirr_val_root else None
     s2_params, rerank_secs = 0, 0.0
     if args.rerank:
+        prune_vocab = args.prune_vocab if args.prune_vocab and args.prune_vocab > 0 else None
         rcfg = RerankerConfig(
             top_c=args.top_c, batch_size=args.rerank_batch_size,
-            fusion_alpha=args.alpha, lora_path=args.reranker_lora, prune_vocab=args.prune_vocab,
+            fusion_alpha=args.alpha, lora_path=args.reranker_lora, prune_vocab=prune_vocab,
             max_pixels=args.max_pixels,
         )
         if args.rerank_instruct:
@@ -189,22 +194,23 @@ def main():
         if args.reranker_model:
             rcfg.name = args.reranker_model
         t0 = time.perf_counter()
-        probs_map = {}
+        logits_map = {}
         if num_gpus > 1:
             import torch.multiprocessing as mp
             mp.spawn(_rerank_worker, args=(num_gpus, rcfg, data.queries, data.gallery, predictions, str(out_dir)),
                      nprocs=num_gpus, join=True)
             for r in range(num_gpus):
                 pl = torch.load(out_dir / f"s2_rank_{r}.pt", map_location="cpu", weights_only=True)
-                probs_map.update(pl["probs"])
+                logits_map.update(pl["logits"])
                 s2_params = pl["params"]
         else:
             reranker = load_stage2_reranker(rcfg.name, device=args.device, system_prompt=rcfg.system_prompt, instruct=rcfg.instruct, reranker_lora=rcfg.lora_path, prune_vocab=rcfg.prune_vocab, max_pixels=rcfg.max_pixels)
             s2_params = sum(p.numel() for p in reranker.parameters())
             for q in data.queries:
                 cids = predictions[q.query_id][:rcfg.top_c]
-                probs_map[q.query_id] = reranker.score_candidates(
-                    [data.gallery[r] for r in q.reference_ids], q.instruction, [data.gallery[c] for c in cids], batch_size=rcfg.batch_size
+                logits_map[q.query_id] = reranker.score_candidates(
+                    [data.gallery[r] for r in q.reference_ids], q.instruction, [data.gallery[c] for c in cids],
+                    batch_size=rcfg.batch_size, return_logits=True,
                 )
         rerank_secs = time.perf_counter() - t0
         fusion_weights = [float(x) for x in args.fusion_weights.split(",")] if args.fusion_weights else None
@@ -212,10 +218,14 @@ def main():
             q.query_id: fuse_and_rerank(
                 predictions[q.query_id][:rcfg.top_c],
                 scores_map[q.query_id][:rcfg.top_c],
-                probs_map[q.query_id],
+                logits_map[q.query_id],
                 alpha=args.alpha,
                 tail_ids=predictions[q.query_id][rcfg.top_c:],
                 fusion_weights=fusion_weights,
+                fusion_mode=args.fusion_mode,
+                t1=args.t1,
+                t2=args.t2,
+                scores_are_logits=True,
             )
             for q in data.queries
         }
