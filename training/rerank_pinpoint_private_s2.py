@@ -123,7 +123,7 @@ def main():
     ap.add_argument("--s1-part0", required=True)
     ap.add_argument("--s1-part1", required=True)
     ap.add_argument("--reranker-model", default="Alibaba-NLP/core-reranker-2b")
-    ap.add_argument("--reranker-lora", required=True)
+    ap.add_argument("--reranker-lora", default=None, help="Optional LoRA adapter dir (omit for zero-shot reranker)")
     ap.add_argument("--prune-vocab", type=int, default=25000, help="Prune Stage 2 BPE vocab to N tokens (0 to disable)")
     ap.add_argument("--top-c", type=int, default=50)
     ap.add_argument("--batch-size", type=int, default=4)
