@@ -92,6 +92,41 @@ def rerank_combo_loss(
     return l_bce + lam_kl * l_kl + lam_pair * l_pair
 
 
+def sample_combo_cirr_group(
+    query,
+    mined_cands: list[str],
+    all_gallery_ids: list[str],
+    num_negatives: int = 5,
+    rng=None,
+    skip_top_k: int = 10,
+):
+    """Build [pos, up to 3 CIRR img_set negatives, reference_image, Stage-1 hard[skip_top_k:] or random]."""
+    rng = rng or random
+    pos_id = query.positive_ids[0]
+    ref_ids = [r for r in query.reference_ids if r != pos_id]
+    ref_set = set(ref_ids)
+
+    subset_negs = [c for c in query.subset_ids if c != pos_id and c not in ref_set]
+    rng.shuffle(subset_negs)
+    negs = subset_negs[:min(3, num_negatives)]
+    if ref_ids and len(negs) < num_negatives:
+        negs.append(ref_ids[0])
+
+    mined_negs = [c for c in mined_cands[skip_top_k:] if c != pos_id and c not in ref_set and c not in negs]
+    rng.shuffle(mined_negs)
+    for c in mined_negs:
+        if len(negs) >= num_negatives:
+            break
+        negs.append(c)
+
+    if len(negs) < num_negatives:
+        avail = [c for c in all_gallery_ids if c != pos_id and c not in ref_set and c not in negs]
+        need = min(num_negatives - len(negs), len(avail))
+        if need > 0:
+            negs.extend(rng.sample(avail, need))
+    return [pos_id] + negs[:num_negatives]
+
+
 def sample_clean_cirr_group(
     query,
     mined_cands: list[str],
@@ -287,9 +322,17 @@ def _score_pair_chunk(model, processor, yes_id: int, no_id: int, prompt_text: st
     return last_logits[:, yes_id] - last_logits[:, no_id]
 
 
-def mine_stage1_candidates(queries: list, gallery: dict, lora_adapter: str | None, top_c: int, device: str, tmp_dir: Path | None = None) -> dict[str, list[str]]:
-    """Run Stage 1 Qwen3-VL-Embedding-2B (using all GPUs via mp.spawn) to mine Top-C hard negatives."""
-    qcfg = Qwen3ModelConfig()
+def mine_stage1_candidates(
+    queries: list,
+    gallery: dict,
+    lora_adapter: str | None,
+    top_c: int,
+    device: str,
+    tmp_dir: Path | None = None,
+    model_name: str | None = None,
+) -> dict[str, list[str]]:
+    """Run Stage 1 retriever (using all GPUs via mp.spawn) to mine Top-C hard negatives."""
+    qcfg = Qwen3ModelConfig(name=model_name) if model_name else Qwen3ModelConfig()
     num_gpus = torch.cuda.device_count() if torch.device(device).type == "cuda" else 0
     if num_gpus > 1:
         import torch.multiprocessing as mp
@@ -347,9 +390,45 @@ def evaluate_cirr_dev(model, processor, yes_id: int, no_id: int, dev_queries: li
     return evaluate_predictions(preds, dev_queries, ks=(1, 5, 10))
 
 
+def restore_training_state(
+    st: dict,
+    optimizer,
+    scheduler,
+    scaler,
+    total_steps: int,
+    lr: float,
+    rng: random.Random,
+    seed: int,
+    rank: int,
+) -> int:
+    """Restore optimizer/scheduler/scaler/RNG state on resume, failing fast on 0-step no-op and respecting --lr."""
+    start_step = int(st.get("step", 0))
+    if start_step >= total_steps:
+        raise ValueError(
+            f"--steps ({total_steps}) must be greater than resumed step ({start_step}); "
+            "pass a larger total --steps to train additional steps."
+        )
+    optimizer.load_state_dict(st["optimizer"])
+    scheduler.load_state_dict(st["scheduler"])
+    scaler.load_state_dict(st["scaler"])
+    if hasattr(scheduler, "base_lrs") and scheduler.base_lrs:
+        if any(abs(float(b) - float(lr)) > 1e-12 for b in scheduler.base_lrs):
+            scheduler.base_lrs = [float(lr) for _ in scheduler.base_lrs]
+            new_lrs = [base * fn(scheduler.last_epoch) for base, fn in zip(scheduler.base_lrs, scheduler.lr_lambdas)]
+            for pg, new_lr in zip(optimizer.param_groups, new_lrs):
+                pg["lr"] = new_lr
+            scheduler._last_lr = new_lrs
+    if "rng_state" in st and rank == 0:
+        rng.setstate(st["rng_state"])
+    else:
+        rng.seed(seed + rank + start_step * 1000003)
+    return start_step
+
+
 def main():
     parser = argparse.ArgumentParser(description="Fine-tune Qwen3-VL-Reranker-2B with LCE + GradCache on CIRR")
     parser.add_argument("--cirr-root", required=True)
+    parser.add_argument("--stage1-model", default=Qwen3ModelConfig().name, help="Stage 1 base model for mining (e.g. Alibaba-NLP/core-emb-2b)")
     parser.add_argument("--stage1-lora", default=None)
     parser.add_argument("--mined-cache", default="checkpoints/qwen3_lce/cirr_stage1_mined.pt")
     parser.add_argument("--model-name", default=RerankerConfig().name)
@@ -376,7 +455,7 @@ def main():
     parser.add_argument("--distill-weight", type=float, default=0.1, help="Gated teacher KL weight in public_list mode when --teacher-scores is provided")
     parser.add_argument("--distill-temp", type=float, default=2.0)
     parser.add_argument("--distill-mse-weight", type=float, default=0.1)
-    parser.add_argument("--prune-vocab", type=int, default=25000, help="Keep first N BPE tokens + special/yes/no tokens (0 to disable; 25000 -> ~3.995B <= 4.0B)")
+    parser.add_argument("--prune-vocab", type=int, default=0, help="Keep first N BPE tokens + special/yes/no tokens (0 to disable; 25000 -> ~3.995B <= 4.0B)")
     parser.add_argument("--lr", type=float, default=1e-5)
     parser.add_argument("--eval-every", type=int, default=50)
     parser.add_argument("--save-every", type=int, default=0, help="Optional checkpoint interval (steps) independent of eval")
@@ -414,7 +493,10 @@ def main():
     mined_path = Path(args.mined_cache)
     if rank == 0 and not mined_path.is_file():
         print(f"Mining Stage 1 Top-{args.top_c} hard negatives for {len(train_queries)} train + {len(dev_queries)} dev queries...")
-        mined_map = mine_stage1_candidates(train_queries + dev_queries, full_train.gallery, args.stage1_lora, args.top_c, str(device), tmp_dir=out_dir)
+        mined_map = mine_stage1_candidates(
+            train_queries + dev_queries, full_train.gallery, args.stage1_lora, args.top_c, str(device),
+            tmp_dir=out_dir, model_name=args.stage1_model,
+        )
         mined_path.parent.mkdir(parents=True, exist_ok=True)
         torch.save(mined_map, mined_path)
         print(f"Saved mined hard negatives to {mined_path}")
@@ -464,6 +546,10 @@ def main():
     if args.resume_from:
         from peft import PeftModel
         raw_model = PeftModel.from_pretrained(base_model, args.resume_from, is_trainable=True)
+        if hasattr(raw_model, "enable_input_require_grads"):
+            raw_model.enable_input_require_grads()
+        if hasattr(raw_model, "gradient_checkpointing_enable"):
+            raw_model.gradient_checkpointing_enable()
     else:
         raw_model = apply_causal_lora(base_model, r=args.lora_r, lora_alpha=lora_alpha, lora_dropout=0.05, target_modules=targets)
     raw_model.train()
@@ -473,29 +559,24 @@ def main():
     optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.01)
     scheduler = make_warmup_cosine_scheduler(optimizer, args.steps, warmup_ratio=0.10)
     scaler = torch.amp.GradScaler("cuda", enabled=(dtype == torch.float16))
+    rng = random.Random(args.seed + rank)
     start_step = 0
     if args.resume_from:
         st_path = Path(args.resume_from) / "training_state.pt"
         if st_path.is_file():
             st = torch.load(st_path, map_location="cpu", weights_only=False)
-            optimizer.load_state_dict(st["optimizer"])
-            scheduler.load_state_dict(st["scheduler"])
-            scaler.load_state_dict(st["scaler"])
-            start_step = int(st.get("step", 0))
+            start_step = restore_training_state(st, optimizer, scheduler, scaler, args.steps, args.lr, rng, args.seed, rank)
             if rank == 0:
-                print(f"Resumed optimizer/scheduler/scaler from {st_path} at step={start_step}")
+                print(f"Resumed optimizer/scheduler/scaler/rng from {st_path} at step={start_step}")
 
     eval_top_c = min(args.top_c, 20)
     loss_mode = args.loss_type if args.loss_type is not None else args.loss_mode
     prompt_helper = Qwen3VLReranker(raw_model, processor, yes_id, no_id, DEFAULT_SYSTEM_PROMPT, DEFAULT_INSTRUCT)
-    zs_metrics, best_hit1, history = {}, 0.0, []
+    zs_metrics, best_hit1, history = {}, -1.0, []
     if rank == 0 and args.eval_every <= args.steps:
         zs_metrics = evaluate_cirr_dev(raw_model, processor, yes_id, no_id, dev_queries, full_train.gallery, mined_map, top_c=eval_top_c)
-        best_hit1 = zs_metrics["Hit@1"]
         history.append({"step": 0, **zs_metrics})
-        print(f"[step=0] CIRR-dev Hit@1={best_hit1:.4f} mAP@10={zs_metrics['mAP@10']:.4f} (world_size={world_size}, loss_mode={loss_mode})")
-        raw_model.save_pretrained(out_dir / "best_adapter")
-        processor.save_pretrained(out_dir / "best_adapter")
+        print(f"[step=0] CIRR-dev Hit@1={zs_metrics['Hit@1']:.4f} mAP@10={zs_metrics['mAP@10']:.4f} (world_size={world_size}, loss_mode={loss_mode})")
     if world_size > 1:
         dist.barrier()
 
@@ -523,9 +604,13 @@ def main():
         if rank == 0:
             print("Balanced query buckets:", {k: len(v) for k, v in buckets.items()})
 
-    rng = random.Random(args.seed + rank)
+    missing_mined = sum(1 for q_item in train_queries if q_item.query_id not in mined_map)
+    if rank == 0 and missing_mined > 0:
+        print(f"WARNING: {missing_mined}/{len(train_queries)} train queries missing from mined_map (will fall back to subset/random negatives)", flush=True)
+
     local_accum = max(1, args.grad_accum // world_size)
     running_loss = 0.0
+    teacher_ok, teacher_miss = 0, 0
     optimizer.zero_grad(set_to_none=True)
 
     for step in range(start_step + 1, args.steps + 1):
@@ -544,8 +629,12 @@ def main():
                 if teacher_logits is not None and q.query_id in teacher_logits:
                     try:
                         t_aligned = align_teacher_logits(cand_ids, teacher_cands[q.query_id], teacher_logits[q.query_id])
-                    except ValueError:
+                        teacher_ok += 1
+                    except ValueError as exc:
                         t_aligned = None
+                        teacher_miss += 1
+                        if rank == 0 and teacher_miss == 1:
+                            print(f"WARNING: teacher candidate mismatch on query {q.query_id}: {exc}", flush=True)
             elif teacher_logits is not None:
                 cand_ids = teacher_cands[q.query_id]
                 raw_t = teacher_logits[q.query_id]
@@ -556,10 +645,15 @@ def main():
                     cand_ids = [cand_ids[i] for i in order]
                     raw_t = [raw_t[i] for i in order]
                 t_scores = torch.tensor(raw_t, dtype=torch.float32)
+            elif args.clean_cirr_group and loss_mode == "combo":
+                cand_ids = sample_combo_cirr_group(
+                    q, mined_map.get(q.query_id, []), all_gallery_ids,
+                    num_negatives=args.num_negatives, rng=rng, skip_top_k=args.skip_top_k,
+                )
             elif args.clean_cirr_group:
                 cand_ids = sample_clean_cirr_group(
                     q, mined_map.get(q.query_id, []), all_gallery_ids,
-                    slate_size=args.slate_size, rng=rng, skip_top_k=args.skip_top_k,
+                    num_negatives=args.num_negatives, rng=rng, skip_top_k=args.skip_top_k,
                     return_labels=False,
                 )
             else:
@@ -629,6 +723,12 @@ def main():
         optimizer.zero_grad(set_to_none=True)
         running_loss += step_loss
 
+        if loss_mode == "public_list" and teacher_logits is not None and step == start_step + 1 and teacher_ok == 0 and teacher_miss > 0:
+            raise RuntimeError(
+                f"Teacher distillation matched 0/{teacher_miss} slates in step {step}; "
+                "check --teacher-scores candidate alignment instead of silently disabling distillation."
+            )
+
         if rank == 0 and step % 10 == 0:
             print(f"step={step}/{args.steps} {loss_mode}_loss={running_loss / 10:.4f} lr={scheduler.get_last_lr()[0]:.2e}")
             running_loss = 0.0
@@ -638,7 +738,7 @@ def main():
                 ckpt_dir = out_dir / f"step_{step}_adapter"
                 raw_model.save_pretrained(ckpt_dir)
                 processor.save_pretrained(ckpt_dir)
-                torch.save({"step": step, "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(), "scaler": scaler.state_dict()}, ckpt_dir / "training_state.pt")
+                torch.save({"step": step, "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(), "scaler": scaler.state_dict(), "rng_state": rng.getstate()}, ckpt_dir / "training_state.pt")
             if world_size > 1:
                 dist.barrier()
 
@@ -658,7 +758,7 @@ def main():
         last_dir = out_dir / "last_adapter"
         raw_model.save_pretrained(last_dir)
         processor.save_pretrained(last_dir)
-        torch.save({"step": args.steps, "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(), "scaler": scaler.state_dict()}, last_dir / "training_state.pt")
+        torch.save({"step": args.steps, "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(), "scaler": scaler.state_dict(), "rng_state": rng.getstate()}, last_dir / "training_state.pt")
         (out_dir / "train_summary.json").write_text(
             json.dumps({"zero_shot_dev": zs_metrics, "best_dev_hit1": best_hit1, "history": history}, indent=2),
             encoding="utf-8",

@@ -17,6 +17,7 @@ class Qwen3ModelConfig:
     use_system_prompt: bool = False
     add_generation_prompt: bool = False
     dtype: str = "float16"
+    max_pixels: int | None = None
 
 
 @dataclass

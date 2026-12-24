@@ -186,12 +186,25 @@ class Qwen3VLRetriever(nn.Module):
         add_generation_prompt: bool = False,
         lora_adapter: str | None = None,
         label_multi_images: bool = False,
+        max_pixels: int | None = None,
     ):
         from transformers import AutoModel, AutoProcessor
 
         target_device = torch.device(device)
         dtype = torch.float16 if target_device.type == "cuda" else torch.float32
-        processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True)
+        if max_pixels is not None and max_pixels > 0:
+            try:
+                processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True, max_pixels=max_pixels)
+            except TypeError:
+                processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True)
+            img_proc = getattr(processor, "image_processor", None)
+            if img_proc is not None:
+                if hasattr(img_proc, "max_pixels"):
+                    img_proc.max_pixels = max_pixels
+                if isinstance(getattr(img_proc, "size", None), dict) and "longest_edge" in img_proc.size:
+                    img_proc.size["longest_edge"] = max_pixels
+        else:
+            processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True)
         if hasattr(processor, "tokenizer"):
             processor.tokenizer.padding_side = "left"
         model = AutoModel.from_pretrained(model_name, torch_dtype=dtype, trust_remote_code=True).to(target_device)

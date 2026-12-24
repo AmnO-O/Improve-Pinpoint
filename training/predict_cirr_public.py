@@ -75,7 +75,8 @@ def _rerank_worker(rank: int, world_size: int, rcfg: RerankerConfig, queries: li
             batch_size=rcfg.batch_size,
             return_logits=True,
         )
-    torch.save({"logits": logits, "params": sum(p.numel() for p in reranker.parameters())}, Path(out_dir) / f"s2_rank_{rank}.pt")
+    probs = {qid: torch.sigmoid(torch.tensor(ls, dtype=torch.float32)).tolist() for qid, ls in logits.items()}
+    torch.save({"logits": logits, "probs": probs, "params": sum(p.numel() for p in reranker.parameters())}, Path(out_dir) / f"s2_rank_{rank}.pt")
 
 
 def main():
@@ -91,7 +92,7 @@ def main():
     parser.add_argument("--rerank", action="store_true")
     parser.add_argument("--reranker-model", default=None)
     parser.add_argument("--reranker-lora", default=None)
-    parser.add_argument("--prune-vocab", type=int, default=25000, help="Prune Stage 2 BPE vocab to N tokens (0 to disable)")
+    parser.add_argument("--prune-vocab", type=int, default=0, help="Prune Stage 2 BPE vocab to N tokens (0 to disable; 25000 for <=4B)")
     parser.add_argument("--top-c", type=int, default=20)
     parser.add_argument("--rerank-batch-size", type=int, default=2)
     parser.add_argument("--max-pixels", type=int, default=448 * 448, help="Max pixels per image in Stage 2 reranker")

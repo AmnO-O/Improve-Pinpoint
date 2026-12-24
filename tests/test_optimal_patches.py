@@ -279,17 +279,17 @@ def test_cli_defaults_and_label_multi_images():
     assert cirr_defaults["--fusion-mode"] == "temp_softmax"
     assert cirr_defaults["--t1"] == 0.12
     assert cirr_defaults["--t2"] == 5.0
-    assert cirr_defaults["--prune-vocab"] == 25000
+    assert cirr_defaults["--prune-vocab"] == 0
 
     pp_s2_defaults = _extract_argparse_defaults(REPO_ROOT / "training" / "rerank_pinpoint_private_s2.py")
     assert pp_s2_defaults["--fusion-mode"] == "temp_softmax"
     assert pp_s2_defaults["--t1"] == 0.12
     assert pp_s2_defaults["--t2"] == 5.0
-    assert pp_s2_defaults["--prune-vocab"] == 25000
+    assert pp_s2_defaults["--prune-vocab"] == 0
 
     s2_train_defaults = _extract_argparse_defaults(REPO_ROOT / "training" / "train_stage2_qwen3_lce.py")
     assert s2_train_defaults["--loss-mode"] == "public_list"
-    assert s2_train_defaults["--prune-vocab"] == 25000
+    assert s2_train_defaults["--prune-vocab"] == 0
     assert s2_train_defaults["--slate-size"] == 10
     assert s2_train_defaults["--top-c"] == 50
 
@@ -559,3 +559,153 @@ def test_stage1_all_gather_single_process_passthrough_and_max_pixels():
     assert "img_proc.max_pixels = args.max_pixels" in src
     assert 'img_proc.size["longest_edge"] = args.max_pixels' in src
     assert 'torch.amp.GradScaler("cuda", enabled=(dtype == torch.float16))' in src
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression tests for Stage 2 resume, best_adapter, combo sampler, mining,
+#    max_pixels inference parity, and s2_rank probs compatibility
+# ---------------------------------------------------------------------------
+
+
+def test_restore_training_state_guards_0step_replays_rng_and_respects_new_lr():
+    from training.train_stage1 import make_warmup_cosine_scheduler
+    from training.train_stage2_qwen3_lce import restore_training_state
+
+    p = torch.nn.Parameter(torch.randn(4))
+    opt = torch.optim.AdamW([p], lr=1e-5)
+    sched = make_warmup_cosine_scheduler(opt, total_steps=100, warmup_ratio=0.10)
+    scaler = torch.amp.GradScaler("cuda", enabled=False)
+    rng = random.Random(42)
+    for _ in range(10):
+        opt.step()
+        sched.step()
+        rng.random()
+
+    saved_state = {
+        "step": 10,
+        "optimizer": opt.state_dict(),
+        "scheduler": sched.state_dict(),
+        "scaler": scaler.state_dict(),
+        "rng_state": rng.getstate(),
+    }
+    expected_next = rng.random()
+
+    # 1. Resuming with total_steps <= start_step must fail fast (never silent 0-step no-op)
+    with pytest.raises(ValueError, match="must be greater than resumed step"):
+        restore_training_state(saved_state, opt, sched, scaler, total_steps=10, lr=1e-5, rng=random.Random(42), seed=42, rank=0)
+
+    # 2. Resuming with larger total_steps restores exact RNG stream and applies a new --lr
+    p2 = torch.nn.Parameter(torch.randn(4))
+    opt2 = torch.optim.AdamW([p2], lr=5e-5)
+    sched2 = make_warmup_cosine_scheduler(opt2, total_steps=200, warmup_ratio=0.10)
+    rng2 = random.Random(42)
+    step = restore_training_state(saved_state, opt2, sched2, scaler, total_steps=200, lr=5e-5, rng=rng2, seed=42, rank=0)
+    assert step == 10
+    assert rng2.random() == expected_next
+    assert abs(sched2.base_lrs[0] - 5e-5) < 1e-12
+    assert opt2.param_groups[0]["lr"] > 2e-5  # scaled with new 5e-5 base_lr, not old 1e-5
+
+    # 3. On 2-GPU resume, rank 1 must NOT share rank 0's saved rng_state (avoids duplicate slates across GPUs)
+    rng_r1 = random.Random(43)
+    restore_training_state(saved_state, opt2, sched2, scaler, total_steps=200, lr=5e-5, rng=rng_r1, seed=42, rank=1)
+    assert rng_r1.random() != expected_next
+
+    # 4. Legacy checkpoint without rng_state must NOT replay step 0's RNG stream
+    legacy_state = {k: v for k, v in saved_state.items() if k != "rng_state"}
+    rng_fresh = random.Random(42)
+    rng_legacy = random.Random(42)
+    restore_training_state(legacy_state, opt2, sched2, scaler, total_steps=200, lr=5e-5, rng=rng_legacy, seed=42, rank=0)
+    assert [rng_legacy.random() for _ in range(5)] != [rng_fresh.random() for _ in range(5)]
+
+
+def test_sample_combo_cirr_group_winning_recipe_and_num_negatives():
+    from training.train_stage2_qwen3_lce import sample_combo_cirr_group
+
+    q = SimpleNamespace(
+        positive_ids=["pos1"],
+        reference_ids=["ref1"],
+        subset_ids=["ref1", "pos1", "sub1", "sub2", "sub3", "sub4"],
+    )
+    mined = [f"top{i}" for i in range(1, 11)] + [f"mid{i}" for i in range(11, 30)]
+    gallery = ["ref1", "pos1"] + [f"g{i}" for i in range(20)]
+
+    # Exact winning combo recipe: pos + 3 img_set + 1 ref + 1 mined[10:]
+    cids = sample_combo_cirr_group(q, mined, gallery, num_negatives=5, rng=random.Random(7), skip_top_k=10)
+    assert len(cids) == 6
+    assert cids[0] == "pos1"
+    negs = cids[1:]
+    assert sum(1 for c in negs if c.startswith("sub")) == 3
+    assert "ref1" in negs
+    assert sum(1 for c in negs if c.startswith("mid")) == 1
+    assert not any(c.startswith("top") for c in negs)
+
+    # Custom num_negatives is strictly respected
+    cids_7 = sample_combo_cirr_group(q, mined, gallery, num_negatives=7, rng=random.Random(7), skip_top_k=10)
+    assert len(cids_7) == 8
+
+
+def test_stage2_trainer_regression_invariants():
+    import training.train_stage2_qwen3_lce as s2_mod
+
+    src = inspect.getsource(s2_mod.main)
+    # 1. Step 0 must NOT save best_adapter; best_hit1 starts at -1.0
+    assert "zs_metrics, best_hit1, history = {}, -1.0, []" in src
+    step0_block = src.split("if rank == 0 and args.eval_every <= args.steps:")[1].split("if world_size > 1:")[0]
+    assert "best_adapter" not in step0_block
+    # 2. Resuming re-enables gradient checkpointing
+    resume_block = src.split("if args.resume_from:")[1].split("else:")[0]
+    assert "gradient_checkpointing_enable" in resume_block
+    assert "enable_input_require_grads" in resume_block
+    # 3. Missing mined queries warn and 0% teacher alignment raises instead of silent drop
+    assert "missing from mined_map" in src
+    assert "Teacher distillation matched 0/" in src
+    # 4. Mining supports --stage1-model instead of hardcoding Qwen3 base
+    mine_src = inspect.getsource(s2_mod.mine_stage1_candidates)
+    assert "Qwen3ModelConfig(name=model_name)" in mine_src
+
+
+def test_retriever_from_pretrained_applies_max_pixels():
+    from ml.retriever import Qwen3VLRetriever
+
+    fake_img_proc = SimpleNamespace(max_pixels=12845056, size={"longest_edge": 12845056})
+    fake_proc = SimpleNamespace(image_processor=fake_img_proc, tokenizer=SimpleNamespace(padding_side="right"))
+
+    class FakeModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros(1))
+
+    with patch("transformers.AutoProcessor.from_pretrained", return_value=fake_proc) as p_mock, \
+         patch("transformers.AutoModel.from_pretrained", return_value=FakeModel()):
+        ret = Qwen3VLRetriever.from_pretrained("Alibaba-NLP/core-emb-2b", device="cpu", max_pixels=448 * 448)
+        assert ret is not None
+        assert fake_img_proc.max_pixels == 448 * 448
+        assert fake_img_proc.size["longest_edge"] == 448 * 448
+        assert p_mock.call_args.kwargs.get("max_pixels") == 448 * 448
+
+
+def test_rerank_worker_saves_both_logits_and_probs(tmp_path):
+    from ml.config import RerankerConfig
+    from training.predict_cirr_public import _rerank_worker
+
+    class FakeReranker(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.p = torch.nn.Parameter(torch.zeros(2))
+
+        def score_candidates(self, ref_paths, instruction, cand_paths, batch_size=2, return_logits=False):
+            assert return_logits is True
+            return [2.0, -2.0]
+
+    q = SimpleNamespace(query_id="q1", reference_ids=("r1",), instruction="change color")
+    gallery = {"r1": "r1.jpg", "c1": "c1.jpg", "c2": "c2.jpg"}
+    cand_map = {"q1": ["c1", "c2"]}
+    with patch("torch.cuda.set_device"), \
+         patch("training.predict_cirr_public.load_stage2_reranker", return_value=FakeReranker()):
+        _rerank_worker(0, 1, RerankerConfig(top_c=2), [q], gallery, cand_map, str(tmp_path))
+
+    pl = torch.load(tmp_path / "s2_rank_0.pt", map_location="cpu", weights_only=True)
+    assert "logits" in pl and "probs" in pl
+    assert pl["logits"]["q1"] == [2.0, -2.0]
+    expected_probs = torch.sigmoid(torch.tensor([2.0, -2.0]))
+    assert torch.allclose(torch.tensor(pl["probs"]["q1"]), expected_probs, atol=1e-6)
