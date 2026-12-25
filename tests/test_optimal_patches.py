@@ -732,3 +732,168 @@ def test_rerank_worker_saves_both_logits_and_probs(tmp_path):
     assert pl["logits"]["q1"] == [2.0, -2.0]
     expected_probs = torch.sigmoid(torch.tensor([2.0, -2.0]))
     assert torch.allclose(torch.tensor(pl["probs"]["q1"]), expected_probs, atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 7. Weight sharing (embed_tokens + lm_head + visual) & Mutual k-NN voting
+# ---------------------------------------------------------------------------
+
+
+def _make_fake_qwen3_pair(mismatch_visual: bool = False, mismatch_embed: bool = False):
+    torch.manual_seed(0)
+    shared_embed_w = torch.randn(16, 8)
+    shared_vis_w = torch.randn(8, 8)
+
+    class FakeVisual(nn.Module):
+        def __init__(self, w):
+            super().__init__()
+            self.proj = nn.Linear(8, 8, bias=False)
+            with torch.no_grad():
+                self.proj.weight.copy_(w)
+
+    class FakeRetrieverModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.visual = FakeVisual(shared_vis_w)
+            self.embed_tokens = nn.Embedding(16, 8)
+            with torch.no_grad():
+                self.embed_tokens.weight.copy_(shared_embed_w)
+            self.text_layer = nn.Linear(8, 8, bias=False)
+
+        def get_input_embeddings(self):
+            return self.embed_tokens
+
+    class FakeRerankerInner(nn.Module):
+        def __init__(self):
+            super().__init__()
+            w = shared_vis_w + (0.5 if mismatch_visual else 0.0)
+            self.visual = FakeVisual(w)
+            self.embed_tokens = nn.Embedding(16, 8)
+            with torch.no_grad():
+                self.embed_tokens.weight.copy_(shared_embed_w + (0.5 if mismatch_embed else 0.0))
+            self.text_layer = nn.Linear(8, 8, bias=False)
+
+    class FakeRerankerModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = FakeRerankerInner()
+            self.lm_head = nn.Linear(8, 16, bias=False)
+            self.lm_head.weight = self.model.embed_tokens.weight
+
+        def get_input_embeddings(self):
+            return self.model.embed_tokens
+
+        def set_input_embeddings(self, mod):
+            self.model.embed_tokens = mod
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+    return SimpleNamespace(model=FakeRetrieverModel()), SimpleNamespace(model=FakeRerankerModel())
+
+
+def test_share_qwen3_backbone_weights_shares_embed_lm_head_and_visual():
+    from ml.pipeline import count_unique_parameters, share_qwen3_backbone_weights
+
+    ret, rer = _make_fake_qwen3_pair()
+    # Before sharing: each has embed(128) + visual(64) + text(64) = 256 -> total 512
+    assert count_unique_parameters(ret.model, rer.model) == 512
+
+    stats = share_qwen3_backbone_weights(ret, rer, verify=True)
+    assert stats["before_params"] == 512
+    assert stats["after_params"] == 320  # 512 - 128(embed/lm_head) - 64(visual)
+    assert stats["saved_params"] == 192
+    assert stats["shared_embed"] and stats["shared_lm_head"] and stats["shared_visual"]
+
+    # Confirm embed_tokens, lm_head, and visual all point to exact same storage
+    assert rer.model.get_input_embeddings().weight.data_ptr() == ret.model.get_input_embeddings().weight.data_ptr()
+    assert rer.model.get_output_embeddings().weight.data_ptr() == ret.model.get_input_embeddings().weight.data_ptr()
+    assert rer.model.model.visual.proj.weight.data_ptr() == ret.model.visual.proj.weight.data_ptr()
+    assert count_unique_parameters(ret.model, rer.model) == 320
+
+    # Verification rejects mismatched weights instead of silently corrupting
+    ret_bad_v, rer_bad_v = _make_fake_qwen3_pair(mismatch_visual=True)
+    with pytest.raises(ValueError, match="Vision encoder weight mismatch"):
+        share_qwen3_backbone_weights(ret_bad_v, rer_bad_v, verify=True)
+
+    ret_bad_e, rer_bad_e = _make_fake_qwen3_pair(mismatch_embed=True)
+    with pytest.raises(ValueError, match="embed_tokens weights differ"):
+        share_qwen3_backbone_weights(ret_bad_e, rer_bad_e, verify=True)
+
+
+def test_build_second_search_queries_and_mutual_knn_vote_query():
+    from ml.pipeline import build_second_search_queries, mutual_knn_vote_query
+
+    # Gallery: 2 clusters + 1 reference + 1 noisy hub
+    g_ids = ["ref", "pos1", "pos2", "pos3", "neg1", "neg2"]
+    g_emb = torch.nn.functional.normalize(
+        torch.tensor([
+            [1.0, 0.0, 0.0, 0.0],   # ref
+            [0.95, 0.30, 0.0, 0.0], # pos1 (high S2)
+            [0.92, 0.38, 0.0, 0.0], # pos2 (missing S2, close to pos1 & pos3)
+            [0.94, 0.34, 0.0, 0.0], # pos3 (high S2)
+            [0.0, 0.0, 1.0, 0.0],   # neg1 (low S2)
+            [0.0, 0.0, 0.9, 0.4],   # neg2 (low S2)
+        ], dtype=torch.float32),
+        dim=-1,
+    )
+    g_id2idx = {gid: i for i, gid in enumerate(g_ids)}
+    q_emb = torch.nn.functional.normalize(torch.tensor([[0.6, 0.2, 0.7, 0.0]], dtype=torch.float32), dim=-1)
+    s1_preds = {"q0": ["pos1", "neg1", "pos3", "neg2"]}
+    s2_logits = {"q0": {"pos1": 4.0, "pos3": 3.5, "neg1": -3.0, "neg2": -2.5}}
+
+    q_new = build_second_search_queries(q_emb, ["q0"], s1_preds, s2_logits, g_emb, g_id2idx, top_c=4, top_m=2)
+    assert q_new.shape == (1, 4)
+    # Second search query should move closer to pos2 than original q_emb
+    assert float(q_new[0] @ g_emb[2]) > float(q_emb[0] @ g_emb[2])
+
+    # Mutual k-NN voting should interpolate pos2 from pos1/pos3 and rank all 3 positives above negatives
+    cids = ["pos1", "pos2", "pos3", "neg1", "neg2"]
+    cand_emb = g_emb[1:]
+    s1_scores = (q_emb[0] @ cand_emb.T).tolist()
+    ranked = mutual_knn_vote_query(
+        cids, cand_emb, s1_scores, s2_logits["q0"], ref_emb=g_emb[0],
+        k_neighbors=2, vote_weight=0.8, ref_weight=0.2, top_k=5,
+    )
+    assert set(ranked[:3]) == {"pos1", "pos2", "pos3"}
+    assert set(ranked[3:]) == {"neg1", "neg2"}
+
+    # Edge case: 0 or 1 candidates
+    assert mutual_knn_vote_query([], cand_emb[:0], [], {}) == []
+    assert mutual_knn_vote_query(["only"], cand_emb[:1], [0.5], {}) == ["only"]
+
+
+def test_pinpoint_postprocess_mutual_knn_and_s2_cache_loader(tmp_path):
+    from training.rerank_pinpoint_private_s2 import _load_s2_logits_cache, postprocess_pinpoint_mutual_knn
+
+    # Cache loader merges both list-aligned (s1_preds + logits) and dict-per-query formats
+    p_list = tmp_path / "list_shard.pt"
+    p_dict = tmp_path / "dict_shard.pt"
+    torch.save({"s1_preds": {"q0": ["a", "b"]}, "logits": {"q0": [2.0, -1e9]}}, p_list)
+    torch.save({"logits": {"q0": {"c": 3.0, "b": -1.0}}}, p_dict)
+    merged = _load_s2_logits_cache([str(p_list), str(p_dict)])
+    assert merged == {"q0": {"a": 2.0, "c": 3.0, "b": -1.0}}
+
+    # End-to-end postprocess_pinpoint_mutual_knn excludes references and failed gallery items
+    g_ids = ["ref", "fail", "p1", "p2", "n1", "n2"]
+    g_emb = torch.nn.functional.normalize(
+        torch.tensor([
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.95, 0.3, 0.0],
+            [0.93, 0.35, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.1, 0.0, 0.99],
+        ], dtype=torch.float32),
+        dim=-1,
+    )
+    q_emb = torch.tensor([[0.9, 0.3, 0.1]], dtype=torch.float32)
+    queries = [Query(query_id="q0", reference_ids=("ref",), instruction="test")]
+    preds = postprocess_pinpoint_mutual_knn(
+        queries, q_emb, g_ids, g_emb, failed_g={"fail"},
+        s1_preds={"q0": ["p1", "n1", "p2", "n2"]},
+        s2_logits_map={"q0": {"p1": 4.0, "n1": -3.0}},
+        top_c=4, pool_k=6, k_neighbors=2, device="cpu",
+    )
+    assert "ref" not in preds["q0"] and "fail" not in preds["q0"]
+    assert set(preds["q0"][:2]) == {"p1", "p2"}
