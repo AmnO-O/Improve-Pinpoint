@@ -99,8 +99,9 @@ def sample_combo_cirr_group(
     num_negatives: int = 5,
     rng=None,
     skip_top_k: int = 10,
+    use_ref_as_neg: bool = True,
 ):
-    """Build [pos, up to 3 CIRR img_set negatives, reference_image, Stage-1 hard[skip_top_k:] or random]."""
+    """Build [pos, up to 3 CIRR img_set negatives, optional reference_image, Stage-1 hard[skip_top_k:] or random]."""
     rng = rng or random
     pos_id = query.positive_ids[0]
     ref_ids = [r for r in query.reference_ids if r != pos_id]
@@ -109,7 +110,7 @@ def sample_combo_cirr_group(
     subset_negs = [c for c in query.subset_ids if c != pos_id and c not in ref_set]
     rng.shuffle(subset_negs)
     negs = subset_negs[:min(3, num_negatives)]
-    if ref_ids and len(negs) < num_negatives:
+    if use_ref_as_neg and ref_ids and len(negs) < num_negatives:
         negs.append(ref_ids[0])
 
     mined_negs = [c for c in mined_cands[skip_top_k:] if c != pos_id and c not in ref_set and c not in negs]
@@ -448,6 +449,7 @@ def main():
     parser.add_argument("--loss-mode", choices=["public_list", "combo", "lce"], default="public_list", help="Stage 2 loss mode (default: public_list without s0 Gated KL)")
     parser.add_argument("--loss-type", choices=["lce", "pointwise_bce", "combo", "public_list"], default=None, help="Deprecated alias for --loss-mode (overrides --loss-mode if explicitly set)")
     parser.add_argument("--clean-cirr-group", action="store_true", help="Use sample_clean_cirr_group (enabled automatically for --loss-mode public_list)")
+    parser.add_argument("--no-ref-neg", action="store_true", help="In combo mode, replace the reference-image negative with an extra mined negative")
     parser.add_argument("--unverified-as-unknown", action="store_true", help="Label unverified non-img_set mined candidates as unknown (-1) in public_list_loss")
     parser.add_argument("--skip-top-k", type=int, default=0, help="Skip top-k Stage-1 candidates when mining negatives (default 0 to include S1 Top 1-10)")
     parser.add_argument("--teacher-scores", default=None, help="Optional cirr_teacher8b_scores.pt for offline gated KD / distillation")
@@ -649,6 +651,7 @@ def main():
                 cand_ids = sample_combo_cirr_group(
                     q, mined_map.get(q.query_id, []), all_gallery_ids,
                     num_negatives=args.num_negatives, rng=rng, skip_top_k=args.skip_top_k,
+                    use_ref_as_neg=not args.no_ref_neg,
                 )
             elif args.clean_cirr_group:
                 cand_ids = sample_clean_cirr_group(

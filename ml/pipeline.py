@@ -103,8 +103,10 @@ def fuse_and_rerank(
     t2: float = 5.0,
     scores_are_logits: bool = False,
     rerank_logits=None,
+    ref_scores=None,
+    ref_weight: float = 0.0,
 ):
-    """Stage 3 Score Fusion: 5-feature linear weights, temp_softmax, or z_logit (default)."""
+    """Stage 3 Score Fusion: 5-feature linear weights, temp_softmax, or z_logit (default), plus optional ref similarity."""
     if not (0.0 <= alpha <= 1.0):
         raise ValueError("alpha must be in [0, 1]")
     if len(candidate_ids) != len(stage1_scores):
@@ -147,6 +149,14 @@ def fuse_and_rerank(
         fused = [alpha * a + (1.0 - alpha) * b for a, b in zip(z1, z2)]
     else:
         raise ValueError(f"Unsupported fusion_mode: {fusion_mode!r}")
+
+    if ref_scores is not None and float(ref_weight) != 0.0:
+        if len(ref_scores) != len(candidate_ids):
+            raise ValueError("candidate_ids and ref_scores must match in length")
+        z_fused = _zscore(fused)
+        z_ref = _zscore([float(x) for x in ref_scores])
+        w_ref = float(ref_weight)
+        fused = [a + w_ref * b for a, b in zip(z_fused, z_ref)]
 
     reranked = [cid for _, cid in sorted(zip(fused, candidate_ids), key=lambda x: (-x[0], x[1]))]
     seen = set(reranked)

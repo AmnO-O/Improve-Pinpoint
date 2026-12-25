@@ -643,6 +643,29 @@ def test_sample_combo_cirr_group_winning_recipe_and_num_negatives():
     cids_7 = sample_combo_cirr_group(q, mined, gallery, num_negatives=7, rng=random.Random(7), skip_top_k=10)
     assert len(cids_7) == 8
 
+    # use_ref_as_neg=False replaces reference negative with a second mined negative
+    cids_noref = sample_combo_cirr_group(q, mined, gallery, num_negatives=5, rng=random.Random(7), skip_top_k=10, use_ref_as_neg=False)
+    assert len(cids_noref) == 6 and "ref1" not in cids_noref
+    assert sum(1 for c in cids_noref[1:] if c.startswith("mid")) == 2
+
+
+def test_fuse_and_rerank_reference_similarity_boost():
+    cids = ["a", "b", "c"]
+    s1 = [0.5, 0.5, 0.4]
+    logits = [1.0, 1.0, 0.0]
+    # Without ref_scores, "a" and "b" tie -> "a" wins tie-break
+    base = fuse_and_rerank(cids, s1, None, alpha=0.15, fusion_mode="temp_softmax", rerank_logits=logits, scores_are_logits=True)
+    assert base[0] == "a"
+    # With strong ref_scores favoring "b", "b" rises to rank 1
+    boosted = fuse_and_rerank(
+        cids, s1, None, alpha=0.15, fusion_mode="temp_softmax",
+        rerank_logits=logits, scores_are_logits=True,
+        ref_scores=[0.1, 0.9, 0.2], ref_weight=0.2,
+    )
+    assert boosted[0] == "b"
+    with pytest.raises(ValueError, match="ref_scores"):
+        fuse_and_rerank(cids, s1, None, rerank_logits=logits, scores_are_logits=True, ref_scores=[0.1], ref_weight=0.2)
+
 
 def test_stage2_trainer_regression_invariants():
     import training.train_stage2_qwen3_lce as s2_mod
