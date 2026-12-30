@@ -254,14 +254,20 @@ def build_second_search_queries(
     top_c: int = 50,
     top_m: int = 3,
     seed_weight: float = 0.5,
+    min_prob: float = 0.0,
 ) -> torch.Tensor:
-    """Build pseudo-relevance feedback query embeddings from top-m Stage 2 candidates."""
+    """Build pseudo-relevance feedback query embeddings from top-m Stage 2 candidates.
+
+    When `min_prob > 0` (e.g. 0.5 for confidence-gated Rocchio), only candidates with
+    `sigmoid(logit) > min_prob` expand the query; queries with no confident seed stay unchanged.
+    """
     out = []
+    min_logit = -1e8 if min_prob <= 0.0 else float(torch.logit(torch.tensor(min(1.0 - 1e-6, max(1e-6, float(min_prob))))))
     for qi, qid in enumerate(q_ids):
         s2d = s2_logits_map.get(qid, {})
         cands = s1_preds.get(qid, ())[:top_c]
         scored = sorted(
-            ((float(s2d[c]), c) for c in cands if c in s2d and float(s2d[c]) > -1e8 and c in g_id2idx),
+            ((float(s2d[c]), c) for c in cands if c in s2d and float(s2d[c]) > min_logit and c in g_id2idx),
             key=lambda x: -x[0],
         )[:top_m]
         if scored:
@@ -312,8 +318,9 @@ def mutual_knn_vote_query(
     s_ns = (eq32 @ eq32.T).to(dtype=torch.float64)
     s_ns.fill_diagonal_(-1e9)
 
-    # Mutual k-NN graph (fall back to directed k-NN for isolated nodes)
-    k = min(int(k_neighbors), m - 1)
+    # Mutual k-NN graph (k <= 0 uses nonparametric k = floor(sqrt(m)); fall back to directed k-NN for isolated nodes)
+    k_eff = int(m ** 0.5) if int(k_neighbors) <= 0 else int(k_neighbors)
+    k = max(1, min(k_eff, m - 1))
     top_idx = torch.topk(s_ns, k=k, dim=1).indices
     mask = torch.zeros((m, m), dtype=torch.bool, device=eq32.device)
     mask.scatter_(1, top_idx, True)

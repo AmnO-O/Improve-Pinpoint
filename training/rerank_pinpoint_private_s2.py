@@ -37,7 +37,7 @@ def _load_s2_logits_cache(paths: list[str]) -> dict[str, dict[str, float]]:
     for p in paths:
         pl = torch.load(p, map_location="cpu", weights_only=False)
         logits_map = pl.get("logits", {})
-        s1_preds = pl.get("s1_preds", {})
+        s1_preds = pl.get("s1_preds") or pl.get("preds") or {}
         for qid, val in logits_map.items():
             dst = merged.setdefault(qid, {})
             if isinstance(val, dict):
@@ -79,6 +79,10 @@ def postprocess_pinpoint_mutual_knn(
     ref_weight: float = 0.20,
     k_neighbors: int = 15,
     vote_weight: float = 0.80,
+    top_m: int = 3,
+    min_prob: float = 0.0,
+    temp_graph: float = 0.08,
+    missing_penalty: float = 0.35,
     device: str = "cpu",
 ) -> dict[str, list[str]]:
     """Run second search + wide-pool Mutual k-NN voting with reference similarity on all queries."""
@@ -86,7 +90,10 @@ def postprocess_pinpoint_mutual_knn(
     q_norm = q_emb.float()
     q_norm = q_norm / (q_norm.norm(dim=-1, keepdim=True) + 1e-6)
     q_ids = [q.query_id for q in queries]
-    q_new = build_second_search_queries(q_norm, q_ids, s1_preds, s2_logits_map, g_norm, g_id2idx, top_c=top_c)
+    q_new = build_second_search_queries(
+        q_norm, q_ids, s1_preds, s2_logits_map, g_norm, g_id2idx,
+        top_c=top_c, top_m=top_m, min_prob=min_prob,
+    )
 
     g_dev = g_norm.to(device=device, dtype=torch.float16 if str(device).startswith("cuda") else torch.float32)
     bad_dev = bad_mask.to(device=device)
@@ -130,6 +137,8 @@ def postprocess_pinpoint_mutual_knn(
                 s2_logits_map.get(q.query_id, {}),
                 ref_emb=rq,
                 k_neighbors=k_neighbors,
+                temp_graph=temp_graph,
+                missing_penalty=missing_penalty,
                 alpha=alpha,
                 t1=t1,
                 t2=t2,
@@ -260,7 +269,8 @@ def main():
     ap.add_argument("--t2", type=float, default=5.0)
     ap.add_argument("--ref-weight", type=float, default=0.20, help="Weight for reference-image cosine similarity z-score")
     ap.add_argument("--second-search", action="store_true", help="Enable second-search wide pool + Mutual k-NN voting")
-    ap.add_argument("--mutual-knn-k", type=int, default=15, help="Mutual k-NN neighborhood size when --second-search is set")
+    ap.add_argument("--parameter-free", action="store_true", help="Use zero-PinPoint-tuned nonparametric rules: confidence-gated Rocchio (p>0.5, top_m=5), k=floor(sqrt(|P|)), symmetric 0.5/0.5 Markov diffusion (vote_weight=1.0), temp_graph=t1, missing_penalty=0.0")
+    ap.add_argument("--mutual-knn-k", type=int, default=15, help="Mutual k-NN neighborhood size when --second-search is set (<=0 for floor(sqrt(|P|)))")
     ap.add_argument("--vote-weight", type=float, default=0.80, help="Mutual k-NN voting weight when --second-search is set")
     ap.add_argument("--s2-cache", nargs="+", default=None, help="Optional precomputed Stage 2 .pt files to skip GPU reranking")
     ap.add_argument("--sub-zip", default=None, help="Optional path to export verified submission .zip")
@@ -325,13 +335,16 @@ def main():
 
     if args.s2_cache:
         s2_aligned = _load_s2_logits_cache(args.s2_cache)
+        n_valid_s2 = sum(len(v) for v in s2_aligned.values())
+        if n_valid_s2 == 0:
+            raise ValueError(f"Loaded 0 valid Stage 2 logits from {args.s2_cache}; check candidate ID key ('s1_preds' or 'preds')")
         logits_map = {
             q.query_id: [s2_aligned.get(q.query_id, {}).get(c, -1e9) for c in s1_preds[q.query_id][:rcfg.top_c]]
             for q in shard_queries
         }
         failed_cands_map = {}
         s2_params = 0
-        print(f"Loaded Stage 2 cache from {len(args.s2_cache)} file(s) ({len(s2_aligned)} queries)", flush=True)
+        print(f"Loaded Stage 2 cache from {len(args.s2_cache)} file(s) ({len(s2_aligned)} queries, {n_valid_s2} valid logits)", flush=True)
     else:
         print(f"Stage 2 Shard {args.shard_idx}/{args.num_shards}: queries[{s0}:{s1}]={len(shard_queries)}", flush=True)
         from transformers import AutoModelForImageTextToText, AutoProcessor
@@ -374,6 +387,7 @@ def main():
         for qid, vals in logits_map.items()
     }
     if args.second_search:
+        pf = bool(args.parameter_free)
         fused_preds = postprocess_pinpoint_mutual_knn(
             shard_queries,
             q_emb[s0:s1],
@@ -388,8 +402,12 @@ def main():
             t1=args.t1,
             t2=args.t2,
             ref_weight=args.ref_weight,
-            k_neighbors=args.mutual_knn_k,
-            vote_weight=args.vote_weight,
+            k_neighbors=0 if pf else args.mutual_knn_k,
+            vote_weight=1.0 if pf else args.vote_weight,
+            top_m=5 if pf else 3,
+            min_prob=0.5 if pf else 0.0,
+            temp_graph=args.t1 if pf else 0.08,
+            missing_penalty=0.0 if pf else 0.35,
             device=s1_device,
         )
     else:

@@ -31,3 +31,9 @@ frontend/.next/
 .idea/
 .DS_Store
 Thumbs.db
+
+# LaTeX build artifacts
+report/*.aux
+report/*.log
+report/*.out
+report/*.toc

@@ -1,0 +1,8 @@
+{
+  "before_params": 4255064064,
+  "after_params": 3536942080,
+  "saved_params": 718121984,
+  "shared_embed": true,
+  "shared_lm_head": true,
+  "shared_visual": true
+}

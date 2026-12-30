@@ -1,0 +1,23 @@
+{
+  "before_params": 4255064064,
+  "after_params": 3536942080,
+  "saved_params": 718121984,
+  "shared_embed": true,
+  "shared_lm_head": true,
+  "shared_visual": true,
+  "under_4b": true,
+  "vram_before_mb": 8125.92,
+  "vram_after_mb": 6756.71,
+  "vram_saved_mb": 1369.21,
+  "q_emb_max_abs_diff": 0.0,
+  "g_emb_max_abs_diff": 0.0,
+  "s2_logits_before": [
+    2.8984375,
+    -5.73828125
+  ],
+  "s2_logits_after": [
+    2.8984375,
+    -5.73828125
+  ],
+  "s2_logit_max_abs_diff": 0.0
+}

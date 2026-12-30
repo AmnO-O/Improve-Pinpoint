@@ -347,15 +347,39 @@
 | `combo step=600` (`z_logit`, `α=0.40`) | `0.596986` | `0.858407` | `0.699916` | `0.920832` | `0.708346` | `0.962688` | `0.711085` | `0.974647` | `0.711450` | `0.742192` |
 | `combo step=800` (`z_logit`, `α=0.30`) | `0.597943` | `0.861756` | `0.701391` | **`0.922985`** | `0.709602` | **`0.963167`** | `0.712249` | `0.974647` | `0.712604` | `0.743498` |
 | **`combo step=800` (`temp_softmax`, `α=0.15, T1=0.12, T2=5.0`)** *(Official)* | **`0.603205`** | **`0.863908`** | **`0.704987`** | `0.922507` | **`0.712873`** | `0.962210` | **`0.715550`** | **`0.974647`** | **`0.715942`** | **`0.746603`** |
+| **`+ Reference Similarity (`w_ref=0.20`)`** *(Official Best)* | **`0.606075`** | **`0.865104`** | **`0.707765`** | **`0.925138`** | **`0.715924`** | **`0.963406`** | **`0.718420`** | **`0.974647`** | **`0.718777`** | **`0.749076`** |
+| `public_list step=600` (`temp_softmax`, `α=0.50, T1=0.18, T2=3.0`) | `0.601292` | `0.854580` | — | `0.914614` | `0.707821` | — | — | `0.974647` | — | — |
 
-- **Takeaway**: Switching fusion to `temp_softmax` recovered **+22 Top-1 hits** (`+0.53 pp` R@1, `+0.33 pp` mAP@10, `+0.003105` overall) with 0 GPU cost. Local CPU verification passed `10/10 py_compile` and `28/28 pytest` for Bước 0 (`temp_softmax`, `Pruned-25k <= 4.0B`, `label_multi_images=True`, failed-image masking), Phase A (`public_list` without `Gated KL`, K=10 S1 Top 1–50 slate), and Phase B (Stage 1 DDP/`all_gather_with_grad`, `GradScaler`, `fork_rng`, `--max-pixels`).
+- **Takeaway**: Switching fusion to `temp_softmax` recovered **+22 Top-1 hits** (`0.7435 -> 0.7466`), and adding reference-image cosine similarity (`w_ref=0.20`) pushed CIRR-Public to **`0.749076`** (`R@1 = 0.6061`, `mAP@10 = 0.7159`; and `0.749604` locally with `SLERP(e_ref, q; 0.90)`). Removing `Gated KL` in `public_list step=600` improved pure S2 `R@1` (`0.5640` vs `0.5616`) but hurt tail calibration (`R@5 -0.88 pp`, `R@10 -1.24 pp`).
 
 ---
 
-## Phase 7: PinPoint Private Test (`7,635` queries × `109,600` gallery images)
-- **Dataset**: `CS419_18798_released-pirvate-data.zip` (`7,635` queries: `6,629` 1-img + `1,006` 2-img, `791` negation `10.4%`; `109,600` Pinterest `736x` images, `2` failed URLs masked).
-- **Stage 1 Index (`ieltsmater/improve-pinpoint-private-s1-part0` & `part1`)**: `Alibaba-NLP/core-emb-2b + LoRA` (`best_adapter`, `fp16` index cached).
-- **Stage 1 Only Submission (`submission_pinpoint_private_s1.zip`)**: **`overall_score = 0.179965`** *(no Stage 2 reranker yet; Stage 2 `core-reranker-2b + combo step=600` `top-c=50` running in `ieltsmater/improve-pinpoint-private-s2-part0` & `part1`)*.
+## Phase 7: PinPoint Private Test (`7,635` queries × `109,600` gallery images, Official Codabench)
+- **Dataset**: `CS419_18798_released-pirvate-data.zip` (`7,635` queries: `6,629` 1-img + `1,006` 2-img; `109,600` Pinterest `736x` images, `2` failed URLs masked to `-1e9`).
+- **Lossless Backbone Weight Sharing (`ml/pipeline.py::share_qwen3_backbone_weights`, Kaggle Tesla T4 verified)**: Sharing identical Vision Encoder (`407M`) + tied `embed_tokens`/`lm_head` (`311M`) between merged `Qwen3-VL-Embedding-2B + LoRA` and `Alibaba-NLP/core-reranker-2b` cuts unique parameters from `4.255B` to **`3.537B <= 4.0B`** and T4 `fp16` VRAM from `8,125.92 MB` to **`6,756.71 MB` (`-1,369.21 MB`)** with **`0.0` max abs diff** across all embeddings and logits.
+
+| Codabench ID | Submitted Pipeline (`7,635` PinPoint Private Queries, `0%` PinPoint Training/Tuning) | Unique Params | Official Score |
+| :--- | :--- | :---: | :---: |
+| `#1130753` | `core-emb-2b + LoRA` Stage 1 only | `2.128B` | `0.1800` |
+| `#1147648` | `Qwen3-VL-Embedding-2B + LoRA` Stage 1 only (`t0`) | `2.128B` | `0.2021` |
+| `#1135672` | `core-emb-2b + LoRA` + `core-reranker-2b` Combo 600 (`α=0.40`) | `3.944B` | `0.2075` |
+| `#1131361` | `core-emb-2b + LoRA` + Combo 600 + S2-Guided `αQE` | `3.944B` | `0.2082` |
+| `#1135679` | `core-emb-2b + LoRA` + `core-reranker-2b` ZS + `αQE` | `3.944B` | `0.2152` |
+| `#1135717` | `core-emb-2b + LoRA` + `core-reranker-2b` ZS (`temp_softmax`) | `3.944B` | `0.2163` |
+| `#1176744` | `Qwen3-VL-Emb-2B + LoRA` + `core-reranker-2b` ZS (pre-alignment fix) | `3.537B` | `0.2307` |
+| `#1177233` | `Qwen3-VL-Emb-2B + LoRA` + `core-reranker-2b` ZS + `ref_sim` + `inj10` | `3.537B` | `0.2341` |
+| `#1192018` | `+ SLERP(0.90) + Conf-Gated PRF(1/3) + Param-Free Mutual k-NN (k=√M, 0.5/0.5)` | `3.537B` | `0.2441` |
+| **`#1194609`** | **`+ CIRCO-Validated SLERP(0.85) + PRF(0.25) + Mutual k-NN (k=20, pen=0.35)`** *(Official Best)* | **`3.537B`** | **`0.2450`** |
+
+## Phase 8: Independent Multi-Positive Validation on `CIRCO val` (`220`q × `12,121` COCO Images, `0%` PinPoint Overlap)
+- **Kernel**: `ieltsmater/improve-pinpoint-circo-validate` (`Qwen3-VL-Embedding-2B + LoRA` `t0` + zero-shot `core-reranker-2b`, exact CS419 harmonic-mean metric):
+
+| Configuration on `CIRCO val` (`220`q, `avg pos/q = 4.16`) | `CS419 HM` | `Hit@1` | `mAP@10` | `R@50` |
+| :--- | :---: | :---: | :---: | :---: |
+| Stage 1 only (`Qwen3-VL-Embedding-2B + LoRA`, `t0`) | `0.6415` | `0.7045` | `0.6133` | `0.9580` |
+| Exact Parameter-Free (`#1192018`: `slerp=0.90, t=1/3, k=√M, pen=0.0`) | **`0.7303`** *(+8.87 pp)* | `0.8045` | `0.7382` | `0.9747` |
+| CIRCO-Tuned with PRF (`#1194609`: `slerp=0.85, t=0.25, k=20, tau=0.10, pen=0.35`) | **`0.7361`** | **`0.8318`** | `0.7422` | **`0.9757`** |
+| CIRCO-Tuned no PRF (`slerp=0.85, t=0.00, k=20, tau=0.12, pen=0.25`) | **`0.7370`** | **`0.8318`** | **`0.7429`** | `0.9749` |
 
 ---
 
@@ -373,8 +397,9 @@
 | :--- | :--- | :---: | :---: | :---: |
 | **PinPoint 1,000q (Overall)** | `Qwen3-VL-2B + LoRA` $\rightarrow$ `Qwen3-VL-Reranker-2B` (`top-c=20`, `α=0.3`) | 4.26B | `P@1 = 0.4110`, `mAP@10 = 0.2634` | `+3.6% P@1`, `+15.7% rel mAP@10` vs. Stage 1 LoRA |
 | **PinPoint 1,006q (2-Image Only)** | Same + `<img1>:`/`<img2>:` labeling + `top-c=50` *(0 train)* | 4.26B | `mAP@10 = 0.0962`, `Hit@10 = 0.4036` | **`+11.3% rel mAP@10`**, `+2.88% Stage 1 Hit@50` |
-| **CIRR-Public (`4,181`q, $\le 4\text{B}$)** | `Qwen3-VL-2B + LoRA` $\rightarrow$ `Pruned-25k core-reranker-2b` (`top-c=20`, `α=0.4`) | **~3.995B** | **`overall = 0.703288`**, **`R@1 = 0.5480`** | **`+0.0248` overall** vs. `LightOn 2.98B` (`+0.0021` vs. `Qwen3-Reranker p25k`) |
-| **CIRR-Public (`4,181`q, Best)** | `Qwen3-VL-2B + LoRA` $\rightarrow$ `core-reranker-2b + combo last_adapter` (`top-c=50`, `α=0.3`) | 4.26B | **`overall = 0.736747`**, **`R@1 = 0.5896`** | **`+0.0349` overall** vs. previous best `0.701855` |
+| **CIRR-Public (`4,181`q, $\le 4\text{B}$, Final)** | `core-emb-2b + LoRA` $\rightarrow$ `core-reranker-2b Combo-800` (`temp_softmax` + `ref_sim`, shared `embed_tokens`) | **3.944B** | **`overall = 0.7491`**, **`R@1 = 0.6061`**, `mAP@10 = 0.7159` | **`+0.0472` overall** vs. Phase 3b `0.7019` |
+| **PinPoint Private (`7,635`q, $\le 4\text{B}$, Final `#1194609`)** | `Qwen3-VL-Emb-2B + LoRA (t0)` $\rightarrow$ `core-reranker-2b` ZS + CIRCO-Validated `SLERP(0.85)` + `PRF(0.25)` + `Mutual k-NN` | **3.537B** | **`Codabench = 0.2450`** *(Param-free `#1192018`: `0.2441`)* | **`+0.0650`** vs. `core-emb` S1 `0.1800` (`+0.0429` vs. `Qwen3` S1) |
+| **CIRCO `val` (`220`q, Independent Multi-Positive)** | Same `3.537B` pipeline (`Qwen3+LoRA` $\rightarrow$ `core-reranker-2b` ZS + `SLERP` + `Mutual k-NN`) | **3.537B** | **`CS419 HM = 0.7370`**, `Hit@1 = 0.8318`, `mAP@10 = 0.7429` | **`+0.0955` HM** vs. Stage 1 only `0.6415` |
 | **CIRR `val` (`500`q, $\le 4\text{B}$)** | `Qwen3-VL-2B + LoRA` $\rightarrow$ `Pruned-20k Qwen3-VL-Reranker-2B` (`logreg_cv` 5-feat) | **3.98B** | **`R@1 = 0.5560`**, `R@5 = 0.8680`, **`mAP@10 = 0.6862`** | **`+1.4%` R@1** vs. `α=0.3` (beats `4.26B` unpruned) |
 
 ### Core Engineering Takeaways

@@ -570,7 +570,7 @@ def test_prune_qwen_reranker_vocab_lossless_bpe_and_logits():
     old_yes, old_no = fast_tok.encode("yes")[0], fast_tok.encode("no")[0]
     old_ids = torch.tensor([fast_tok.encode("y e <|img|>")])
     old_logits = model(old_ids)[0, -1]
-    old_diff = float(old_logits[old_yes] - old_logits[old_no])
+    old_diff = float((old_logits[old_yes] - old_logits[old_no]).detach())
 
     # Keep first 8 BPE IDs (0..7) + special token <|img|> (11) -> drops x,z,w (8,9,10) -> new size 9
     new_size = prune_qwen_reranker_vocab(model, fast_tok, keep_bpe_tokens=8)

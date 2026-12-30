@@ -897,3 +897,42 @@ def test_pinpoint_postprocess_mutual_knn_and_s2_cache_loader(tmp_path):
     )
     assert "ref" not in preds["q0"] and "fail" not in preds["q0"]
     assert set(preds["q0"][:2]) == {"p1", "p2"}
+
+
+def test_parameter_free_confidence_gated_rocchio_and_auto_sqrt_mknn():
+    from ml.pipeline import build_second_search_queries, mutual_knn_vote_query
+
+    g_emb = torch.nn.functional.normalize(
+        torch.tensor([[1.0, 0.0], [0.98, 0.2], [0.0, 1.0], [0.1, 0.99]], dtype=torch.float32), dim=-1
+    )
+    g_id2idx = {"c0": 0, "c1": 1, "c2": 2, "c3": 3}
+    q_emb = torch.nn.functional.normalize(torch.tensor([[0.6, 0.8], [0.6, 0.8]], dtype=torch.float32), dim=-1)
+
+    # q_low has all negative logits (sigmoid < 0.5) -> must stay unchanged; q_hi has c0 > 0 -> shifts toward c0
+    q_new = build_second_search_queries(
+        q_emb,
+        ["q_low", "q_hi"],
+        {"q_low": ["c0", "c1"], "q_hi": ["c0", "c2"]},
+        {"q_low": {"c0": -0.5, "c1": -2.0}, "q_hi": {"c0": 3.0, "c2": -2.0}},
+        g_emb,
+        g_id2idx,
+        top_m=5,
+        seed_weight=0.5,
+        min_prob=0.5,
+    )
+    assert torch.allclose(q_new[0], q_emb[0], atol=1e-6)
+    assert float(q_new[1] @ g_emb[0]) > float(q_emb[1] @ g_emb[0])
+
+    # k_neighbors=0 triggers nonparametric k = floor(sqrt(m)) and symmetric vote_weight=1.0
+    ranked = mutual_knn_vote_query(
+        ["c0", "c1", "c2", "c3"],
+        g_emb,
+        [0.5, 0.4, 0.6, 0.3],
+        {"c0": 3.0, "c2": -2.0},
+        k_neighbors=0,
+        temp_graph=0.12,
+        missing_penalty=0.0,
+        vote_weight=1.0,
+        top_k=4,
+    )
+    assert set(ranked[:2]) == {"c0", "c1"}
