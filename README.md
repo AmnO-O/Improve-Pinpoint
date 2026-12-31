@@ -4,6 +4,7 @@ Parameter-efficient two-stage **Composed Image Retrieval (CIR)** system built on
 
 - **Authors**: Dang Dinh Trung, Bui Nguyen Duc Trong, Bui Cong Vinh, Pham Huu Nam, Le Quoc Vi (HCMUS)
 - **Final Report**: [report/report.pdf](report/report.pdf) ([LaTeX source](report/report.tex))
+- **End-to-End Reproducibility Notebook (Kaggle / Colab / Local GPU)**: [reproduce_pipeline.ipynb](reproduce_pipeline.ipynb)
 - **Full Benchmark & Ablation Log**: [RESULTS.md](RESULTS.md)
 
 ## Final Verified Results (`≤ 4.0B` Unique Parameters, `0%` PinPoint Training/Tuning)
@@ -55,6 +56,8 @@ Improve-Pinpoint/
 ---
 
 ## Reproducibility Guide
+
+> **Quick Start (Notebook):** Open [reproduce_pipeline.ipynb](reproduce_pipeline.ipynb) on Kaggle (`2× T4`), Colab, or a local GPU to run setup, unit tests, lossless weight-sharing verification, training, and submission export step-by-step.
 
 ### 1. Environment Setup & Unit Tests (`39/39` Passing)
 ```bash
