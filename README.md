@@ -80,11 +80,11 @@ All Stage 1/3 hyperparameters (`p1_edit + p3_concise`, `neg_weight=0.15`, `slerp
 ```bash
 # Step A (CIRR-only Stage 1 LoRA training, 2x GPU):
 torchrun --nproc_per_node=2 -m training.train_stage1_qwen3 \
-  --model Qwen/Qwen3-VL-Embedding-2B --cirr-dir /path/to/cirr --out-dir checkpoints/qwen3_s1_lora
+  --model-name Qwen/Qwen3-VL-Embedding-2B --cirr-root /path/to/cirr --output-dir checkpoints/qwen3_s1_lora
 
-# Step B (Encode 109,600 PinPoint gallery images across 2 shards on 2x T4):
+# Step B (Encode 109,600 PinPoint gallery images across 2 shards on 2x T4; --encode-queries on shard 0):
 python -m training.encode_pinpoint_private_s1 --data-dir /path/to/pinpoint_csvs \
-  --lora-adapter checkpoints/qwen3_s1_lora --shard-idx 0 --num-shards 2 --out-file pp_qwen3_s1_part0.pt
+  --lora-adapter checkpoints/qwen3_s1_lora --shard-idx 0 --num-shards 2 --encode-queries --out-file pp_qwen3_s1_part0.pt
 python -m training.encode_pinpoint_private_s1 --data-dir /path/to/pinpoint_csvs \
   --lora-adapter checkpoints/qwen3_s1_lora --shard-idx 1 --num-shards 2 --out-file pp_qwen3_s1_part1.pt
 
@@ -110,13 +110,17 @@ Verified against Codabench `#1199155`: **byte-identical `submission.csv` (`7,635
 ```bash
 # Train Stage 1 (core-emb-2b + LoRA) and Stage 2 (core-reranker-2b, 800-step 3-term combo loss) on CIRR:
 torchrun --nproc_per_node=2 -m training.train_stage1_qwen3 \
-  --model Alibaba-NLP/core-emb-2b --cirr-dir /path/to/cirr --out-dir checkpoints/core_emb_lora
+  --model-name Alibaba-NLP/core-emb-2b --cirr-root /path/to/cirr --output-dir checkpoints/core_emb_lora
 torchrun --nproc_per_node=2 -m training.train_stage2_qwen3_lce \
-  --reranker-model Alibaba-NLP/core-reranker-2b --cirr-dir /path/to/cirr \
-  --max-steps 800 --balance-classes --out-dir checkpoints/core_s2_combo800
+  --model-name Alibaba-NLP/core-reranker-2b --cirr-root /path/to/cirr \
+  --steps 800 --loss-mode combo --clean-cirr-group --balance-classes --out-dir checkpoints/core_s2_combo800
 
 # Run CIRR Public evaluation & submission export (temp_softmax alpha=0.15, T1=0.12, T2=5.0):
-python -m training.predict_cirr_public --help
+python -m training.predict_cirr_public \
+  --public-source /path/to/cirr-public-data.zip --image-root /path/to/cirr \
+  --lora-adapter checkpoints/core_emb_lora --rerank \
+  --reranker-model Alibaba-NLP/core-reranker-2b --reranker-lora checkpoints/core_s2_combo800 \
+  --fusion-mode temp_softmax --alpha 0.15 --t1 0.12 --t2 5.0 --out-dir outputs/cirr_public
 ```
 
 ### 5. Compile the Final LaTeX Report
