@@ -3,6 +3,7 @@ import argparse
 import json
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 import torch
@@ -41,7 +42,7 @@ def _rerank_worker(rank: int, world_size: int, rcfg: RerankerConfig, q_items: li
 def main():
     parser = argparse.ArgumentParser(description="Stage 2 Qwen3-VL-Reranker-2B on PinPoint")
     parser.add_argument("--parquet", default="pinpoint-dataset/pinpoint_licensed.parquet")
-    parser.add_argument("--image-dir", default="/tmp/pinpoint_images")
+    parser.add_argument("--image-dir", default=str(Path(tempfile.gettempdir()) / "pinpoint_images"))
     parser.add_argument("--out-dir", default="checkpoints/stage2_rerank")
     parser.add_argument("--reranker-model", default=None, help="Override Stage 2 HF model (e.g. OpenGVLab/InternVL3-1B-hf)")
     parser.add_argument("--max-queries", type=int, default=200)

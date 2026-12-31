@@ -328,6 +328,7 @@ def mutual_knn_vote_query(
         return list(cids[:top_k])
 
     eq32 = cand_emb.float()
+    eq32 = eq32 / (eq32.norm(dim=-1, keepdim=True) + 1e-6)
     sq = torch.as_tensor(s1_scores, dtype=torch.float64, device=eq32.device)
     if ref_emb is not None:
         rq = ref_emb.float().to(device=eq32.device)
