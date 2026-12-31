@@ -75,22 +75,22 @@ print(stats)  # after_params = 3,536,942,080 (3.537B <= 4.0B), shared_visual=Tru
 ```
 
 ### 3. Reproduce PinPoint Private Submission `#1199155 (0.2470)` End-to-End
-All Stage 1/3 hyperparameters (`p1_edit + p3_concise`, `neg_weight=0.15`, `slerp_alpha=0.85`, `slerp_prf_t=0.25`, `k=20`, `temp_graph=0.10`, `missing_penalty=0.35`) were selected strictly on independent **CIRCO `val`**.
+All Stage 1/3 hyperparameters (`p1_edit + p3_concise`, `neg_weight=0.15`, `slerp_alpha=0.85`, `slerp_prf_t=0.25`, `k=20`, `temp_graph=0.10`, `missing_penalty=0.35`) were selected strictly on independent **CIRCO `val`**. Training requires a CUDA GPU with `≥ 15 GB` VRAM (tested on `2× Tesla T4`) and official CIRR at `--cirr-root` (`cirr/captions/cap.rc2.*.json`, `cirr/image_splits/split.rc2.*.json`, `train/`, `dev/`).
 
 ```bash
-# Step A (CIRR-only Stage 1 LoRA training, 2x GPU):
+# Step A (CIRR-only Stage 1 LoRA training, 2x GPU; saves checkpoints/qwen3_s1_lora/{best,last}_adapter):
 torchrun --nproc_per_node=2 -m training.train_stage1_qwen3 \
   --model-name Qwen/Qwen3-VL-Embedding-2B --cirr-root /path/to/cirr --output-dir checkpoints/qwen3_s1_lora
 
 # Step B (Encode 109,600 PinPoint gallery images across 2 shards on 2x T4; --encode-queries on shard 0):
 python -m training.encode_pinpoint_private_s1 --data-dir /path/to/pinpoint_csvs \
-  --lora-adapter checkpoints/qwen3_s1_lora --shard-idx 0 --num-shards 2 --encode-queries --out-file pp_qwen3_s1_part0.pt
+  --lora-adapter checkpoints/qwen3_s1_lora/best_adapter --shard-idx 0 --num-shards 2 --encode-queries --out-file pp_qwen3_s1_part0.pt
 python -m training.encode_pinpoint_private_s1 --data-dir /path/to/pinpoint_csvs \
-  --lora-adapter checkpoints/qwen3_s1_lora --shard-idx 1 --num-shards 2 --out-file pp_qwen3_s1_part1.pt
+  --lora-adapter checkpoints/qwen3_s1_lora/best_adapter --shard-idx 1 --num-shards 2 --out-file pp_qwen3_s1_part1.pt
 
 # Step C (Encode CIRCO-validated multi-prompt p1_edit + p3_concise & Dual-Negation phrases):
 python -m training.encode_pinpoint_multiprompt --data-dir /path/to/pinpoint_csvs \
-  --lora-adapter checkpoints/qwen3_s1_lora --out-file pp_qwen3_multiprompt_q.pt
+  --lora-adapter checkpoints/qwen3_s1_lora/best_adapter --out-file pp_qwen3_multiprompt_q.pt
 
 # Step D (Zero-shot Stage 2 core-reranker-2b + SLERP + Spherical Second Search + Mutual k-NN):
 # Omit --s2-cache to run live GPU reranking, or pass precomputed Stage 2 shard caches to reproduce #1199155 byte-for-byte:
@@ -111,15 +111,17 @@ Verified against Codabench `#1199155`: **byte-identical `submission.csv` (`7,635
 # Train Stage 1 (core-emb-2b + LoRA) and Stage 2 (core-reranker-2b, 800-step 3-term combo loss) on CIRR:
 torchrun --nproc_per_node=2 -m training.train_stage1_qwen3 \
   --model-name Alibaba-NLP/core-emb-2b --cirr-root /path/to/cirr --output-dir checkpoints/core_emb_lora
+# (Optional: pre-mine Stage 1 hard negatives on 2 GPUs with --mine-only before torchrun)
 torchrun --nproc_per_node=2 -m training.train_stage2_qwen3_lce \
+  --stage1-model Alibaba-NLP/core-emb-2b --stage1-lora checkpoints/core_emb_lora/best_adapter \
   --model-name Alibaba-NLP/core-reranker-2b --cirr-root /path/to/cirr \
   --steps 800 --loss-mode combo --clean-cirr-group --balance-classes --out-dir checkpoints/core_s2_combo800
 
 # Run CIRR Public evaluation & submission export (temp_softmax alpha=0.15, T1=0.12, T2=5.0):
 python -m training.predict_cirr_public \
   --public-source /path/to/cirr-public-data.zip --image-root /path/to/cirr \
-  --lora-adapter checkpoints/core_emb_lora --rerank \
-  --reranker-model Alibaba-NLP/core-reranker-2b --reranker-lora checkpoints/core_s2_combo800 \
+  --model-name Alibaba-NLP/core-emb-2b --lora-adapter checkpoints/core_emb_lora/best_adapter --rerank \
+  --reranker-model Alibaba-NLP/core-reranker-2b --reranker-lora checkpoints/core_s2_combo800/best_adapter \
   --fusion-mode temp_softmax --alpha 0.15 --t1 0.12 --t2 5.0 --out-dir outputs/cirr_public
 ```
 

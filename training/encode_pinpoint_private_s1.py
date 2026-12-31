@@ -5,6 +5,7 @@ import io
 import os
 from pathlib import Path
 import shutil
+import tempfile
 import time
 import urllib.request
 
@@ -66,7 +67,7 @@ def _worker(rank: int, world_size: int, model_name: str, lora_adapter: str | Non
     )
 
     out_p = Path(out_dir)
-    tmp_root = Path(f"/tmp/pp_s1_rank_{rank}")
+    tmp_root = Path(tempfile.gettempdir()) / f"pp_s1_rank_{rank}"
     tmp_root.mkdir(parents=True, exist_ok=True)
 
     q_indices, q_emb = [], torch.empty(0, dtype=torch.float16)

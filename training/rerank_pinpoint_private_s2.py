@@ -2,6 +2,7 @@
 import argparse
 from pathlib import Path
 import shutil
+import tempfile
 import time
 
 import pandas as pd
@@ -249,7 +250,7 @@ def _rerank_worker(rank: int, world_size: int, rcfg: RerankerConfig, queries: li
     if rank == 0:
         print(f"[rank 0] Loaded Stage 2 reranker: params={s2_params:,} (prune_vocab={rcfg.prune_vocab}, label_multi_images={rcfg.label_multi_images})", flush=True)
     sub_q = queries[rank::world_size]
-    tmp_root = Path(f"/tmp/pp_s2_rank_{rank}")
+    tmp_root = Path(tempfile.gettempdir()) / f"pp_s2_rank_{rank}"
     tmp_root.mkdir(parents=True, exist_ok=True)
 
     logits, failed_cands = {}, {}

@@ -335,7 +335,8 @@ def mine_stage1_candidates(
     """Run Stage 1 retriever (using all GPUs via mp.spawn) to mine Top-C hard negatives."""
     qcfg = Qwen3ModelConfig(name=model_name) if model_name else Qwen3ModelConfig()
     num_gpus = torch.cuda.device_count() if torch.device(device).type == "cuda" else 0
-    if num_gpus > 1:
+    in_ddp = dist.is_available() and dist.is_initialized()
+    if num_gpus > 1 and not in_ddp:
         import torch.multiprocessing as mp
         work_dir = tmp_dir or Path("checkpoints/qwen3_lce")
         work_dir.mkdir(parents=True, exist_ok=True)

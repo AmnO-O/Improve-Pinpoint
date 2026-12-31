@@ -87,6 +87,7 @@ def main():
     parser.add_argument("--max-queries", type=int, default=0, help="Limit queries for fast CIRR eval (0 = all)")
     parser.add_argument("--stage1-cache", default=None, help="Optional Stage 1 predictions/scores cache (.pt)")
     parser.add_argument("--out-dir", default="checkpoints/cirr_public")
+    parser.add_argument("--model-name", default=None, help="Optional Stage 1 HF model name (e.g. Alibaba-NLP/core-emb-2b)")
     parser.add_argument("--lora-adapter", default=None)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--rerank", action="store_true")
@@ -118,7 +119,7 @@ def main():
             data.queries = data.queries[:args.max_queries]
     print(f"Loaded CIRR: {len(data.queries)} queries, {len(data.gallery)} gallery images")
 
-    qcfg = Qwen3ModelConfig()
+    qcfg = Qwen3ModelConfig(name=args.model_name) if args.model_name else Qwen3ModelConfig()
     num_gpus = torch.cuda.device_count() if torch.device(args.device).type == "cuda" else 0
     cache_path = Path(args.stage1_cache) if args.stage1_cache else None
     if cache_path and cache_path.is_file():
