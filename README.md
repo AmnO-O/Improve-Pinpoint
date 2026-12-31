@@ -107,7 +107,7 @@ python -m training.rerank_pinpoint_private_s2 \
   --ref-weight 0.0 --mutual-knn-k 20 --vote-weight 1.0 --temp-graph 0.10 --missing-penalty 0.35 \
   --num-shards 1 --shard-idx 0 --out-file repro_1199155.pt --sub-zip repro_1199155.zip
 ```
-Verified against Codabench `#1199155`: **byte-identical `submission.csv` (`7,635 / 7,635` rows identical)**.
+Verified against Codabench `#1199155`: **byte-identical `submission.csv` (`7,635 / 7,635` rows identical)**. Note: `#1199155` merges Pass-1 (`t0` Top-50) and Pass-2 (newly surfaced Second-Search/multi-prompt candidates) Stage 2 caches (`630,824` logits, ~83 scored candidates/query); running Step D live once without `--s2-cache` scores single-pass Top-50 (`~381,750` pairs).
 
 ### 4. Reproduce CIRR Public (`0.7491` LB / `0.7496` SLERP)
 ```bash

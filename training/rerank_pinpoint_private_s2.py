@@ -408,15 +408,14 @@ def main():
         print(f"Loaded Stage 2 cache from {len(args.s2_cache)} file(s) ({len(s2_aligned)} queries, {n_valid_s2} valid logits)", flush=True)
     else:
         print(f"Stage 2 Shard {args.shard_idx}/{args.num_shards}: queries[{s0}:{s1}]={len(shard_queries)}", flush=True)
-        from transformers import AutoModelForImageTextToText, AutoProcessor
-        AutoProcessor.from_pretrained(args.reranker_model, trust_remote_code=True)
-        AutoModelForImageTextToText.from_pretrained(args.reranker_model, torch_dtype=torch.float16, trust_remote_code=True)
-
         tmp_out = out_file.parent / f"_tmp_s2_{args.shard_idx}"
         tmp_out.mkdir(parents=True, exist_ok=True)
         num_gpus = max(1, torch.cuda.device_count())
 
         if num_gpus > 1:
+            # Pre-download HF files to disk without loading 2.13B weights into parent CPU RAM before mp.spawn.
+            from huggingface_hub import snapshot_download
+            snapshot_download(args.reranker_model)
             mp.spawn(
                 _rerank_worker,
                 args=(num_gpus, rcfg, shard_queries, s1_preds, url_map, args.chunk_queries, str(tmp_out)),

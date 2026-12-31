@@ -3,7 +3,6 @@ import argparse
 from contextlib import nullcontext
 from datetime import timedelta
 import json
-import math
 import os
 import random
 from pathlib import Path
@@ -16,7 +15,6 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from ml.config import Qwen3ModelConfig
 from ml.retriever import VectorSearch, last_token_pool
 from training.datasets.cirr import load_cirr, split_cirr_train_dev
-from training.datasets.pinpoint import load_pinpoint
 from training.evaluate import evaluate_predictions
 from training.train_stage1 import (
     contrastive_loss,
