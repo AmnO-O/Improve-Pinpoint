@@ -103,7 +103,8 @@ def postprocess_pinpoint_mutual_knn(
                 q_anchored.append(q_norm[qi])
         q_norm = torch.stack(q_anchored, dim=0)
     q_ids = [q.query_id for q in queries]
-    q_new = build_second_search_queries(
+    use_dynamic_prf = slerp_alpha is not None or bool(neg_embs)
+    q_new_static = None if use_dynamic_prf else build_second_search_queries(
         q_norm, q_ids, s1_preds, s2_logits_map, g_norm, g_id2idx,
         top_c=top_c, top_m=top_m, min_prob=min_prob, slerp_t=slerp_prf_t,
     )
@@ -117,9 +118,8 @@ def postprocess_pinpoint_mutual_knn(
     for start in range(0, len(queries), bs):
         batch = queries[start:start + bs]
         qb = q_norm[start:start + bs].to(device=device, dtype=g_dev.dtype)
-        qb2 = q_new[start:start + bs].to(device=device, dtype=g_dev.dtype)
         sim_q = torch.matmul(qb, g_dev.T).float()
-        sim_2 = torch.matmul(qb2, g_dev.T).float()
+        neg_pen_cache: dict[int, torch.Tensor] = {}
         if neg_embs and float(neg_weight) > 0.0:
             neg_local = [(bi, start + bi) for bi in range(len(batch)) if (start + bi) in neg_embs]
             if neg_local:
@@ -127,20 +127,39 @@ def postprocess_pinpoint_mutual_knn(
                 neg_mat = (neg_mat / (neg_mat.norm(dim=-1, keepdim=True) + 1e-6)).to(device=device, dtype=g_dev.dtype)
                 neg_pen = float(neg_weight) * torch.clamp(torch.matmul(neg_mat, g_dev.T).float(), min=0.0)
                 for row_i, (bi, _) in enumerate(neg_local):
+                    neg_pen_cache[bi] = neg_pen[row_i]
                     sim_q[bi] = sim_q[bi] - neg_pen[row_i]
-                    sim_2[bi] = sim_2[bi] - neg_pen[row_i]
         if has_bad:
             sim_q[:, bad_dev] = -1e9
-            sim_2[:, bad_dev] = -1e9
         for bi, q in enumerate(batch):
             for r in q.reference_ids:
                 ri = g_id2idx.get(r)
                 if ri is not None:
                     sim_q[bi, ri] = -1e9
-                    sim_2[bi, ri] = -1e9
         _, idx_q = torch.topk(sim_q, k=k_eff, dim=1)
+        idx_q_cpu = idx_q.cpu().tolist()
+
+        if use_dynamic_prf:
+            batch_s1 = {q.query_id: [g_ids[j] for j in idx_q_cpu[bi][:top_c]] for bi, q in enumerate(batch)}
+            qb2 = build_second_search_queries(
+                q_norm[start:start + bs], [q.query_id for q in batch], batch_s1, s2_logits_map, g_norm, g_id2idx,
+                top_c=top_c, top_m=top_m, min_prob=min_prob, slerp_t=slerp_prf_t,
+            ).to(device=device, dtype=g_dev.dtype)
+        else:
+            qb2 = q_new_static[start:start + bs].to(device=device, dtype=g_dev.dtype)
+
+        sim_2 = torch.matmul(qb2, g_dev.T).float()
+        for bi, pen_v in neg_pen_cache.items():
+            sim_2[bi] = sim_2[bi] - pen_v
+        if has_bad:
+            sim_2[:, bad_dev] = -1e9
+        for bi, q in enumerate(batch):
+            for r in q.reference_ids:
+                ri = g_id2idx.get(r)
+                if ri is not None:
+                    sim_2[bi, ri] = -1e9
         _, idx_2 = torch.topk(sim_2, k=k_eff, dim=1)
-        idx_q_cpu, idx_2_cpu, sim_q_cpu = idx_q.cpu().tolist(), idx_2.cpu().tolist(), sim_q.cpu()
+        idx_2_cpu, sim_q_cpu = idx_2.cpu().tolist(), sim_q.cpu()
 
         for bi, q in enumerate(batch):
             seen = set(q.reference_ids) | failed_g
@@ -298,6 +317,9 @@ def main():
     ap.add_argument("--slerp-prf-t", type=float, default=None, help="Optional spherical Second Search interpolation t_prf (e.g. 0.25 from CIRCO val)")
     ap.add_argument("--temp-graph", type=float, default=None, help="Override Mutual k-NN graph temperature (default 0.08, or t1 in --parameter-free)")
     ap.add_argument("--missing-penalty", type=float, default=None, help="Override missing-S2 logit penalty in std units (default 0.35, or 0.0 in --parameter-free)")
+    ap.add_argument("--mp-cache", default=None, help="Optional multi-prompt + Dual-Negation .pt cache (from encode_pinpoint_multiprompt.py)")
+    ap.add_argument("--neg-weight", type=float, default=0.15, help="Dual-Negation subtraction weight when --mp-cache is set")
+    ap.add_argument("--top-m", type=int, default=None, help="Override PRF seed count (default 5 for --parameter-free/--slerp-prf-t, else 3)")
     ap.add_argument("--s2-cache", nargs="+", default=None, help="Optional precomputed Stage 2 .pt files to skip GPU reranking")
     ap.add_argument("--sub-zip", default=None, help="Optional path to export verified submission .zip")
     ap.add_argument("--shard-idx", type=int, default=0)
@@ -325,6 +347,18 @@ def main():
     failed_g = set(p0.get("failed_g", [])) | set(p1.get("failed_g", []))
     q_emb = p0["q_emb"]
     assert p0["q_ids"] == [q.query_id for q in queries], "Query ID order mismatch!"
+    neg_embs = None
+    if args.mp_cache:
+        mp_obj = torch.load(args.mp_cache, map_location="cpu", weights_only=False)
+        assert mp_obj["q_ids"] == [q.query_id for q in queries], "Multi-prompt cache q_ids mismatch!"
+        qp1 = mp_obj["q_p1"].float()
+        qp1 = qp1 / (qp1.norm(dim=-1, keepdim=True) + 1e-6)
+        qp3 = mp_obj["q_p3"].float()
+        qp3 = qp3 / (qp3.norm(dim=-1, keepdim=True) + 1e-6)
+        q_emb = qp1 + qp3
+        q_emb = q_emb / (q_emb.norm(dim=-1, keepdim=True) + 1e-6)
+        neg_embs = {int(k): v.float() for k, v in mp_obj.get("neg_map", {}).items()}
+        print(f"Loaded multi-prompt cache: {args.mp_cache} (negation queries={len(neg_embs)})", flush=True)
     print(f"Merged Stage 1: gallery={tuple(g_emb.shape)}, failed_g={len(failed_g)}, queries={tuple(q_emb.shape)}", flush=True)
 
     t0 = time.perf_counter()
@@ -414,6 +448,10 @@ def main():
     }
     if args.second_search:
         pf = bool(args.parameter_free)
+        shard_neg = (
+            {gi - s0: v for gi, v in neg_embs.items() if s0 <= gi < s1}
+            if neg_embs else None
+        )
         fused_preds = postprocess_pinpoint_mutual_knn(
             shard_queries,
             q_emb[s0:s1],
@@ -430,12 +468,14 @@ def main():
             ref_weight=args.ref_weight,
             k_neighbors=0 if pf else args.mutual_knn_k,
             vote_weight=1.0 if pf else args.vote_weight,
-            top_m=5 if pf else 3,
+            top_m=args.top_m if args.top_m is not None else (5 if (pf or args.slerp_prf_t is not None) else 3),
             min_prob=0.5 if (pf or args.slerp_prf_t is not None) else 0.0,
             temp_graph=args.temp_graph if args.temp_graph is not None else (args.t1 if pf else 0.08),
             missing_penalty=args.missing_penalty if args.missing_penalty is not None else (0.0 if pf else 0.35),
             slerp_alpha=args.slerp_alpha,
             slerp_prf_t=args.slerp_prf_t,
+            neg_embs=shard_neg,
+            neg_weight=args.neg_weight,
             device=s1_device,
         )
     else:

@@ -981,3 +981,7 @@ def test_slerp_and_dual_negation_postprocess():
     )
     assert "ref" not in preds["q0"]
     assert preds["q0"][0] == "pos"
+
+    from training.encode_pinpoint_multiprompt import extract_neg_phrase
+    assert extract_neg_phrase("red dress without sleeves, no logos") == "sleeves, logos"
+    assert extract_neg_phrase("make it brighter") == ""
