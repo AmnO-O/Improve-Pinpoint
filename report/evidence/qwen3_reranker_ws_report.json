@@ -1,0 +1,23 @@
+{
+  "s1_model": "Qwen/Qwen3-VL-Embedding-2B",
+  "s2_model": "Qwen/Qwen3-VL-Reranker-2B",
+  "before_params": 4255064064,
+  "after_params": 3536942080,
+  "saved_params": 718121984,
+  "under_4b": true,
+  "embed_equal": true,
+  "embed_max_diff": 0.0,
+  "embed_numel": 311164928,
+  "head_tied_to_rer_emb": true,
+  "visual_exact_keys": 315,
+  "visual_diff_keys": 0,
+  "visual_exact_numel": 406957056,
+  "visual_diff_numel": 0,
+  "visual_max_diff": 0.0,
+  "shared_embed": true,
+  "shared_lm_head": true,
+  "shared_visual": true,
+  "vram_before_mb": 8125.92,
+  "vram_after_mb": 8125.92,
+  "vram_saved_mb": 0.0
+}

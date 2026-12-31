@@ -14,6 +14,7 @@ checkpoints/*
 *.safetensors
 *.bin
 *.faiss
+*.npz
 
 # Data & artifacts
 data/

@@ -936,3 +936,48 @@ def test_parameter_free_confidence_gated_rocchio_and_auto_sqrt_mknn():
         top_k=4,
     )
     assert set(ranked[:2]) == {"c0", "c1"}
+
+
+def test_slerp_and_dual_negation_postprocess():
+    from ml.pipeline import build_second_search_queries, slerp_embeddings
+    from training.rerank_pinpoint_private_s2 import postprocess_pinpoint_mutual_knn
+
+    v = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float32)
+    w = torch.tensor([[0.0, 1.0, 0.0]], dtype=torch.float32)
+    assert torch.allclose(slerp_embeddings(v, w, 0.0), v, atol=1e-5)
+    assert torch.allclose(slerp_embeddings(v, w, 1.0), w, atol=1e-5)
+    mid = slerp_embeddings(v, w, 0.5)
+    assert torch.allclose(mid, torch.tensor([[2**-0.5, 2**-0.5, 0.0]]), atol=1e-5)
+    # Small-angle stability (identical vectors -> no NaN)
+    same = slerp_embeddings(v, v, 0.85)
+    assert torch.isfinite(same).all() and torch.allclose(same, v, atol=1e-5)
+
+    # Spherical Second Search + Dual-Negation subtraction penalizes negated gallery cluster
+    g_ids = ["ref", "pos", "neg_bad", "other"]
+    g_emb = torch.nn.functional.normalize(
+        torch.tensor([
+            [1.0, 0.0, 0.0],
+            [0.7, 0.7, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.2, 0.2, 0.9],
+        ], dtype=torch.float32),
+        dim=-1,
+    )
+    q_emb = torch.nn.functional.normalize(torch.tensor([[0.5, 0.5, 0.7]], dtype=torch.float32), dim=-1)
+    q_prf = build_second_search_queries(
+        q_emb, ["q0"], {"q0": ["pos", "neg_bad"]}, {"q0": {"pos": 3.0, "neg_bad": -2.0}},
+        g_emb, {g: i for i, g in enumerate(g_ids)}, top_m=5, min_prob=0.5, slerp_t=0.25,
+    )
+    assert float(q_prf[0] @ g_emb[1]) > float(q_emb[0] @ g_emb[1])
+
+    queries = [Query(query_id="q0", reference_ids=("ref",), instruction="no blue")]
+    preds = postprocess_pinpoint_mutual_knn(
+        queries, q_emb, g_ids, g_emb, failed_g=set(),
+        s1_preds={"q0": ["pos", "neg_bad", "other"]},
+        s2_logits_map={"q0": {"pos": 3.0, "neg_bad": -2.0}},
+        top_c=3, pool_k=4, k_neighbors=2, ref_weight=0.0, vote_weight=1.0,
+        slerp_alpha=0.85, slerp_prf_t=0.25,
+        neg_embs={0: torch.tensor([0.0, 0.0, 1.0])}, neg_weight=0.15, device="cpu",
+    )
+    assert "ref" not in preds["q0"]
+    assert preds["q0"][0] == "pos"

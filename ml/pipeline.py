@@ -244,6 +244,22 @@ def share_qwen3_backbone_weights(retriever, reranker, verify: bool = True) -> di
     }
 
 
+def slerp_embeddings(v: torch.Tensor, w: torch.Tensor, alpha: float) -> torch.Tensor:
+    """Spherical linear interpolation from v (alpha=0) to w (alpha=1) on the unit hypersphere."""
+    vn = v.float()
+    wn = w.float()
+    vn = vn / (vn.norm(dim=-1, keepdim=True) + 1e-6)
+    wn = wn / (wn.norm(dim=-1, keepdim=True) + 1e-6)
+    dot = (vn * wn).sum(dim=-1, keepdim=True).clamp(-1.0 + 1e-7, 1.0 - 1e-7)
+    theta = torch.acos(dot)
+    sin_t = torch.sin(theta)
+    small = sin_t.abs() < 1e-5
+    c1 = torch.where(small, torch.full_like(theta, 1.0 - float(alpha)), torch.sin((1.0 - float(alpha)) * theta) / (sin_t + 1e-12))
+    c2 = torch.where(small, torch.full_like(theta, float(alpha)), torch.sin(float(alpha) * theta) / (sin_t + 1e-12))
+    out = c1 * vn + c2 * wn
+    return out / (out.norm(dim=-1, keepdim=True) + 1e-6)
+
+
 def build_second_search_queries(
     q_emb: torch.Tensor,
     q_ids: list[str],
@@ -255,11 +271,13 @@ def build_second_search_queries(
     top_m: int = 3,
     seed_weight: float = 0.5,
     min_prob: float = 0.0,
+    slerp_t: float | None = None,
 ) -> torch.Tensor:
     """Build pseudo-relevance feedback query embeddings from top-m Stage 2 candidates.
 
     When `min_prob > 0` (e.g. 0.5 for confidence-gated Rocchio), only candidates with
     `sigmoid(logit) > min_prob` expand the query; queries with no confident seed stay unchanged.
+    When `slerp_t` is set, interpolates spherically via `slerp_embeddings(q, seed, slerp_t)`.
     """
     out = []
     min_logit = -1e8 if min_prob <= 0.0 else float(torch.logit(torch.tensor(min(1.0 - 1e-6, max(1e-6, float(min_prob))))))
@@ -275,9 +293,12 @@ def build_second_search_queries(
             p = torch.sigmoid(l.clamp(-30.0, 30.0))
             w = (p / (p.sum() + 1e-8)).to(dtype=g_emb.dtype, device=g_emb.device)
             idxs = [g_id2idx[x[1]] for x in scored]
-            seed = (g_emb[idxs] * w.unsqueeze(-1)).sum(dim=0)
-            v = q_emb[qi].float() + float(seed_weight) * seed.float()
-            out.append(v / (v.norm() + 1e-6))
+            seed = (g_emb[idxs] * w.unsqueeze(-1)).sum(dim=0).float()
+            if slerp_t is not None:
+                out.append(slerp_embeddings(q_emb[qi].float().unsqueeze(0), seed.unsqueeze(0), float(slerp_t)).squeeze(0))
+            else:
+                v = q_emb[qi].float() + float(seed_weight) * seed
+                out.append(v / (v.norm() + 1e-6))
         else:
             out.append(q_emb[qi].float())
     return torch.stack(out, dim=0)
