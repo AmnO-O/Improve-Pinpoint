@@ -372,7 +372,7 @@
 | `#1194609` | `+ CIRCO-Validated SLERP(0.85) + PRF(0.25) + Mutual k-NN (k=20, pen=0.35)` | `3.537B` | `0.2455` |
 | **`#1199155`** | **`+ CIRCO-Validated Multi-Prompt (p1_edit + p3_concise) + Dual-Negation`** *(Official Best)* | **`3.537B`** | **`0.2470`** |
 
-## Phase 8: Independent Multi-Positive Validation on `CIRCO val` (`220`q × `12,121` COCO Images, `0%` PinPoint Overlap)
+## Phase 8: Independent Multi-Positive Validation on `CIRCO val` (`220`q × `12,121` COCO Images)
 - **Kernel**: `ieltsmater/improve-pinpoint-circo-validate` (`Qwen3-VL-Embedding-2B + LoRA` `t0` + zero-shot `core-reranker-2b`, exact CS419 harmonic-mean metric):
 
 | Configuration on `CIRCO val` (`220`q, `avg pos/q = 4.16`) | `CS419 HM` | `Hit@1` | `mAP@10` | `R@50` |
@@ -389,7 +389,7 @@
   - **Head-to-Head Pure S2**: On `CIRCO val` (Top-25 zero-shot), **`Qwen/Qwen3-VL-Reranker-2B`** (`HM = 0.7062`, `Hit@1 = 0.8091`) beat `core-reranker-2b` by **`+8.71 pp`** pure S2 (`0.6191`).
   - **Full-System Coverage Trade-Off**: Inside the full Mutual $k$-NN pipeline on `CIRCO val`, Top-50 `core-reranker-2b` still outperformed Top-25 `Qwen/Qwen3-VL-Reranker-2B` (`0.7502` vs `0.7478`), guiding our final `#1199155` (`0.2470` official Codabench) selection and demonstrating that candidate-pool S2 density is critical for Mutual $k$-NN diffusion.
 - **CIRR Weight Sharing Verified (`ieltsmater/improve-pinpoint-cirr-t3-slerp-q`)**: `(Alibaba-NLP/core-emb-2b + LoRA, Alibaba-NLP/core-reranker-2b)` shares identical `visual` + tied `embed_tokens`/`lm_head` (**`3,536,942,080` = `3.537B ≤ 4.0B`**), and `t0 + SLERP(e_ref, q; 0.90)` reaches **`0.749604`** (`R@1 = 0.6078`, `mAP@10 = 0.7162`).
-- **Negative Results on `CIRCO val` (`0%` PinPoint overlap)**: Local Sinkhorn Doubly-Stochastic OT (`7` variants: `HM = 0.7324–0.7435` vs. Row-Softmax Mutual $k$-NN `0.7459`), Gallery-DBA / Inductive Gallery-CSLS / Symmetric-Normalized Mutual $k$-NN on Top-50 S2 (`0.7422–0.7489` vs `0.7535`; helpful only when S2 covers Top-25: `+0.63 pp`), Centering/ABTT (`-0.39` to `-1.26 pp`), $k$-Reciprocal Jaccard (`-0.65` to `-1.78 pp`), multi-hop PPR (`0.7455–0.7470`), Negative-Feedback Rocchio (`0.7460`), Stage 2 `672×672` high-res (`0.7491–0.7500`), and Hard-Locked Top-10 + RRF Recall Rescue (`-7.03 pp` vs Mutual $k$-NN on `CIRCO val`; `-0.83 pp` on CIRR).
+- **Negative Results on `CIRCO val`**: Local Sinkhorn Doubly-Stochastic OT (`7` variants: `HM = 0.7324–0.7435` vs. Row-Softmax Mutual $k$-NN `0.7459`), Gallery-DBA / Inductive Gallery-CSLS / Symmetric-Normalized Mutual $k$-NN on Top-50 S2 (`0.7422–0.7489` vs `0.7535`; helpful only when S2 covers Top-25: `+0.63 pp`), Centering/ABTT (`-0.39` to `-1.26 pp`), $k$-Reciprocal Jaccard (`-0.65` to `-1.78 pp`), multi-hop PPR (`0.7455–0.7470`), Negative-Feedback Rocchio (`0.7460`), Stage 2 `672×672` high-res (`0.7491–0.7500`), and Hard-Locked Top-10 + RRF Recall Rescue (`-7.03 pp` vs Mutual $k$-NN on `CIRCO val`; `-0.83 pp` on CIRR).
 
 ---
 
