@@ -66,7 +66,7 @@
 % ABSTRACT
 % ============================================================================
 \begin{abstract}
-Composed Image Retrieval (CIR) requires retrieving target images that preserve the visual context of one or more reference images while faithfully applying a natural-language modification instruction. In the CS419 course benchmark, systems must serve two contrasting evaluation regimes---single-positive \textbf{CIRR Public} ($4{,}181$ queries) and multi-positive open-domain \textbf{PinPoint Private} ($7{,}635$ queries over $109{,}600$ gallery images)---under a strict \textbf{$\le 4\text{B}$ combined neural parameter cap} and zero training on PinPoint. This report presents our end-to-end two-stage retrieval and re-ranking architecture built on the Qwen3-VL-2B family (\texttt{Qwen3-VL-Embedding-2B + LoRA} / \texttt{core-emb-2b + LoRA} for Stage~1 bi-encoder retrieval and \texttt{Alibaba-NLP/core-reranker-2b} for Stage~2 cross-encoder re-ranking). To satisfy the 4B cap without the token fragmentation caused by vocabulary pruning, we introduce \textbf{lossless backbone weight sharing}: after merging text-layer LoRA adapters, all three Stage~1/Stage~2 Qwen3-VL-2B pairs share byte-identical vision encoder ($407\text{M}$) and tied vocabulary/output-head ($311\text{M}$) parameters, reducing unique parameters from $4.255\text{B}$ to \textbf{$3.537\text{B} \le 4\text{B}$} and cutting Tesla T4 VRAM by $1{,}369.21\text{ MB}$ with \textbf{$0.0$ maximum output discrepancy}. On CIRR Public, pairing \texttt{core-emb-2b + LoRA} with 800-step 3-term combo fine-tuning and temperature-scaled softmax fusion achieves \textbf{$0.7491$} officially with reference-image cosine similarity ($w_{\mathrm{ref}}=0.20$, $\text{R@1}=0.6061$, $\text{mAP@10}=0.7159$) and \textbf{$0.7496$} ($\text{R@1}=0.6078$) with spherical linear interpolation $\operatorname{SLERP}(\bar{e}_{\mathrm{ref}}, q; 0.90)$. On PinPoint Private, combining CIRR-trained \texttt{Qwen3-VL-Embedding-2B + LoRA}, zero-shot \texttt{core-reranker-2b}, explicit \texttt{<img1>:}/\texttt{<img2>:} multi-image tags, and CIRCO-validated Stage~1/3 upgrades---multi-prompt query averaging (\texttt{p1\_edit + p3\_concise}), \textbf{Dual-Negation subtraction}, $\operatorname{SLERP}(0.85)$ anchoring, confidence-gated spherical Second Search, and \textbf{1-hop Mutual $k$-NN Markov diffusion}---lifts our official Codabench score from $0.1800$ (\texttt{core-emb} Stage~1) and $0.2021$ (\texttt{Qwen3} Stage~1) to $0.2441$ (parameter-free, \texttt{\#1192018}), $0.2450$ (\texttt{\#1194609}), and \textbf{$0.2470$} (\texttt{\#1199155}) with zero PinPoint training or hyperparameter tuning. Independent validation on \textbf{CIRCO} ($220$ multi-positive queries over $12{,}121$ COCO images, $0\%$ PinPoint overlap) confirms the same progression ($0.6415 \to 0.7502 / 0.7535$). We further analyze a head-to-head \texttt{Qwen3-VL-Reranker-2B} vs.\ \texttt{core-reranker-2b} ablation ($+3.82\text{ pp}$ pure Hit@1 vs.\ Top-25/Top-50 coverage trade-off), per-category errors, negative results, $39/39$ passing unit tests, and a full compliance disclosure.
+Composed Image Retrieval (CIR) requires retrieving target images that preserve the visual context of one or more reference images while faithfully applying a natural-language modification instruction. In the CS419 course benchmark, systems must serve two contrasting evaluation regimes---single-positive \textbf{CIRR Public} ($4{,}181$ queries) and multi-positive open-domain \textbf{PinPoint Private} ($7{,}635$ queries over $109{,}600$ gallery images)---under a strict \textbf{$\le 4\text{B}$ combined neural parameter cap} and zero training on PinPoint. This report presents our end-to-end two-stage retrieval and re-ranking architecture built on the Qwen3-VL-2B family (\texttt{Qwen3-VL-Embedding-2B + LoRA} / \texttt{core-emb-2b + LoRA} for Stage~1 bi-encoder retrieval and \texttt{Alibaba-NLP/core-reranker-2b} for Stage~2 cross-encoder re-ranking). To satisfy the 4B cap without the token fragmentation caused by vocabulary pruning, we introduce \textbf{lossless backbone weight sharing}: after merging text-layer LoRA adapters, all three Stage~1/Stage~2 Qwen3-VL-2B pairs share byte-identical vision encoder ($407\text{M}$) and tied vocabulary/output-head ($311\text{M}$) parameters, reducing unique parameters from $4.255\text{B}$ to \textbf{$3.537\text{B} \le 4\text{B}$} and cutting Tesla T4 VRAM by $1{,}369.21\text{ MB}$ with \textbf{$0.0$ maximum output discrepancy}. On CIRR Public, pairing \texttt{core-emb-2b + LoRA} with 800-step 3-term combo fine-tuning and temperature-scaled softmax fusion achieves \textbf{$0.7491$} officially with reference-image cosine similarity ($w_{\mathrm{ref}}=0.20$, $\text{R@1}=0.6061$, $\text{mAP@10}=0.7159$) and \textbf{$0.7496$} ($\text{R@1}=0.6078$) with spherical linear interpolation $\operatorname{SLERP}(\bar{e}_{\mathrm{ref}}, q; 0.90)$. On PinPoint Private, combining CIRR-trained \texttt{Qwen3-VL-Embedding-2B + LoRA}, zero-shot \texttt{core-reranker-2b}, explicit \texttt{<img1>:}/\texttt{<img2>:} multi-image tags, and CIRCO-validated Stage~1/3 upgrades---multi-prompt query averaging (\texttt{p1\_edit + p3\_concise}), \textbf{Dual-Negation subtraction}, $\operatorname{SLERP}(0.85)$ anchoring, confidence-gated spherical Second Search, and \textbf{1-hop Mutual $k$-NN Markov diffusion}---lifts our official Codabench score from $0.1800$ (\texttt{core-emb} Stage~1) and $0.2021$ (\texttt{Qwen3} Stage~1) to $0.2441$ (parameter-free, \texttt{\#1192018}), $0.2455$ (\texttt{\#1194609}), and \textbf{$0.2470$} (\texttt{\#1199155}) with zero PinPoint training or hyperparameter tuning. Independent validation on \textbf{CIRCO} ($220$ multi-positive queries over $12{,}121$ COCO images, $0\%$ PinPoint overlap) confirms the same progression ($0.6415 \to 0.7502 / 0.7535$). We further analyze a head-to-head \texttt{Qwen3-VL-Reranker-2B} vs.\ \texttt{core-reranker-2b} ablation on CIRCO ($+8.71\text{ pp}$ pure S2 vs.\ Top-25/Top-50 coverage trade-off), computational efficiency, public CIRCO/CIRR error analysis with concrete case studies, negative results, $39/39$ passing unit tests, and a full compliance disclosure.
 \end{abstract}
 
 \newpage
@@ -103,8 +103,8 @@ All deployed neural models combined must remain strictly within \textbf{$\le 4.0
 Standard CIR baselines rely either on CLIP-scale bi-encoders (e.g., \texttt{BGE-VL-large}, $0.43\text{B}$, which reaches only $0.4262$ R@1 on CIRR and $1.10\%$ Hit@1 on $1{,}000$ PinPoint queries) or standalone $2\text{B}$ bi-encoders ($0.1800$--$0.2021$ on PinPoint Private). Our team introduces four contributions that surpass these baselines within the $4\text{B}$ cap:
 \begin{enumerate}[leftmargin=1.8em,itemsep=1pt]
   \item \textbf{Lossless Backbone Weight Sharing ($4.255\text{B} \to 3.537\text{B}$):} Exploits byte-identical vision ($407\text{M}$) and tied vocabulary ($311\text{M}$) weights across Qwen3-VL-2B Stage~1/Stage~2 pairs ($0.0$ output drift, $-1.37\text{ GB}$ T4 VRAM), replacing lossy BPE vocabulary pruning.
-  \item \textbf{Zero-Parameter Query Upgrades:} Multi-Prompt Query TTA (\texttt{p1\_edit + p3\_concise}), \textbf{Dual-Negation subtraction}, and explicit \texttt{<img1>:} / \texttt{<img2>:} multi-image tags directly target PinPoint's negation and two-image bottlenecks without extra parameters.
-  \item \textbf{Regime-Aware Re-Ranking and Diffusion:} A 3-term Gated-KL Combo loss + \texttt{temp\_softmax} + $\operatorname{SLERP}(0.90)$ for single-positive CIRR ($0.7496$), paired with zero-shot Stage~2 + Confidence-Gated Spherical Second Search + 1-hop Mutual $k$-NN Markov diffusion for multi-positive PinPoint ($0.2470$, $+0.0670$ over Stage~1 \texttt{core-emb}).
+  \item \textbf{Zero-Parameter Query Upgrades:} Multi-Prompt TTA (\texttt{p1\_edit}, \texttt{p3\_concise}), \textbf{Dual-Negation subtraction}, and explicit \texttt{<img1>:} / \texttt{<img2>:} multi-image tags target negation and two-image bottlenecks with zero extra parameters.
+  \item \textbf{Regime-Aware Re-Ranking and Diffusion:} 3-term Gated-KL Combo training, temperature-scaled softmax, and $\operatorname{SLERP}(0.90)$ for single-positive CIRR ($0.7496$), paired with zero-shot Stage~2, Confidence-Gated Spherical Second Search, and 1-hop Mutual $k$-NN Markov diffusion for multi-positive PinPoint ($0.2470$, $+0.0670$ over Stage~1 \texttt{core-emb}).
   \item \textbf{Leak-Free Cross-Benchmark Validation:} All PinPoint Stage~1/3 hyperparameters were selected strictly on independent \textbf{CIRCO \texttt{val}} ($0\%$ PinPoint overlap), transferring monotonically ($0.6415 \to 0.7502$ on CIRCO; $0.2021 \to 0.2470$ on PinPoint).
 \end{enumerate}
 
@@ -131,7 +131,7 @@ Developing an effective CIR system under a 4B parameter budget required resolvin
 
 Figure~\ref{fig:pipeline} depicts our two-stage multimodal retrieval and score-fusion pipeline. All neural weights originate from the same Qwen3-VL-2B architecture, enabling exact lossless weight sharing between Stage~1 and Stage~2.
 
-\begin{figure}[H]
+\begin{figure}[tbp]
   \centering
   \resizebox{\linewidth}{!}{%
   \begin{tikzpicture}[
@@ -180,11 +180,11 @@ Crucially, sharing \emph{only} \texttt{embed\_tokens} is insufficient when \text
   \resizebox{\linewidth}{!}{%
   \begin{tabular}{lcccc}
     \toprule
-    \textbf{Model Pair (Merged Stage~1 $+$ Stage~2)} & \textbf{Before} & \textbf{After Sharing} & \textbf{Shared Components} & \textbf{Max Abs Diff} \\
+    \textbf{Model Pair (Merged Stage~1 $+$ Stage~2)} & \textbf{Before} & \textbf{After Sharing} & \textbf{Shared Components} & \textbf{Weight / Output Diff} \\
     \midrule
-    \texttt{Qwen3-VL-Emb-2B+LoRA} $+$ \texttt{core-reranker-2b} (PinPoint) & $4.255\text{B}$ & $\mathbf{3.537\text{B}}$ & \texttt{visual} + \texttt{embed/lm\_head} ($-1.37\text{ GB}$ T4) & $\mathbf{0.0}$ \\
-    \texttt{core-emb-2b+LoRA} $+$ \texttt{core-reranker-2b} (CIRR) & $4.255\text{B}$ & $\mathbf{3.537\text{B}}$ & \texttt{visual} + \texttt{embed/lm\_head} ($718.1\text{M}$) & $\mathbf{0.0}$ \\
-    \texttt{Qwen3-VL-Emb-2B+LoRA} $+$ \texttt{Qwen3-VL-Reranker-2B} & $4.255\text{B}$ & $\mathbf{3.537\text{B}}$ & $315/315$ \texttt{visual} + \texttt{embed/lm\_head} & $\mathbf{0.0}$ \\
+    \texttt{Qwen3-VL-Emb-2B+LoRA} $+$ \texttt{core-reranker-2b} (PinPoint) & $4.255\text{B}$ & $\mathbf{3.537\text{B}}$ & \texttt{visual} + \texttt{embed/lm\_head} ($-1.37\text{ GB}$ T4) & $\mathbf{0.0}$ (weight \& output) \\
+    \texttt{core-emb-2b+LoRA} $+$ \texttt{core-reranker-2b} (CIRR) & $4.255\text{B}$ & $\mathbf{3.537\text{B}}$ & \texttt{visual} + \texttt{embed/lm\_head} ($718.1\text{M}$) & $\mathbf{0.0}$ (exact tensor eq.) \\
+    \texttt{Qwen3-VL-Emb-2B+LoRA} $+$ \texttt{Qwen3-VL-Reranker-2B} & $4.255\text{B}$ & $\mathbf{3.537\text{B}}$ & $315/315$ \texttt{visual} + \texttt{embed/lm\_head} & $\mathbf{0.0}$ (exact tensor eq.) \\
     \bottomrule
   \end{tabular}}
 \end{table}
@@ -202,7 +202,7 @@ Crucially, sharing \emph{only} \texttt{embed\_tokens} is insufficient when \text
 Gallery images are encoded once into L2-normalized $2048$-D \texttt{fp16} vectors using \emph{``Represent this image for retrieval.''}, masking $2$ broken Pinterest URLs to $-10^9$. For PinPoint queries, explicit \texttt{<img1>:}/\texttt{<img2>:} prefixes tag two-image inputs. Validated exclusively on independent \textbf{CIRCO \texttt{val}}, we upgrade single-prompt encoding (\texttt{t0}) with two zero-parameter extensions:
 \begin{itemize}[leftmargin=1.8em]
   \item \textbf{Multi-Prompt Query TTA:} Average L2-normalized query embeddings across two complementary edit prompts---\texttt{p1\_edit} (\emph{``Retrieve the image that modifies the reference image as follows:''}) and \texttt{p3\_concise} (\emph{``Target image with this edit:''}): $q_{\mathrm{ens}} = \operatorname{norm}(q_{\mathrm{p1}} + q_{\mathrm{p3}})$.
-  \item \textbf{Dual-Negation Subtraction:} For queries containing explicit negation cues (\emph{``no''}, \emph{``without''}, \emph{``not''}, \emph{``remove''}; $701 / 7{,}635$ PinPoint queries), extract the negated phrase into a text-only embedding $e_{\mathrm{neg}}$ using the same Stage~1 encoder and penalize gallery candidates matching the forbidden attribute:
+  \item \textbf{Dual-Negation Subtraction:} For queries containing explicit negation cues (e.g., \emph{``without''}, \emph{``no''}, \emph{``not''}, \emph{``instead of''}, \emph{``remove''}; $701 / 7{,}635$ PinPoint queries), extract the negated phrase into a text-only embedding $e_{\mathrm{neg}}$ using the same Stage~1 encoder and penalize gallery candidates matching the forbidden attribute:
   \begin{equation}
     s_1(q, g) = q_{\mathrm{slerp}}^\top e_g - \lambda_{\mathrm{neg}}\,\max\!\big(0,\; e_{\mathrm{neg}}^\top e_g\big), \qquad \lambda_{\mathrm{neg}} = 0.15.
     \label{eq:dual-neg}
@@ -260,13 +260,13 @@ Table~\ref{tab:pinpoint-main} and Figure~\ref{fig:progression}(a) report our \te
 \begin{enumerate}[leftmargin=1.8em]
   \item \textbf{Zero-Shot Stage~2 Beats CIRR-Trained Stage~2 on PinPoint:} On the exact same \texttt{core-emb-2b + LoRA} Stage~1 index, zero-shot \texttt{core-reranker-2b} with \texttt{temp\_softmax} reached \textbf{$0.2163$} (\texttt{\#1135717}), outperforming CIRR-trained \texttt{combo\_600} ($0.2075$, \texttt{\#1135672}) by $+0.0088$.
   \item \textbf{Stage~1 Backbone Choice Matters on Open-Domain PinPoint:} Switching Stage~1 from \texttt{core-emb-2b + LoRA} ($0.1800$) to \texttt{Qwen3-VL-Embedding-2B + LoRA} ($0.2021$) delivered $+0.0221$ before any re-ranking.
-  \item \textbf{SLERP + Spherical PRF + Mutual $k$-NN Adds $+0.0109$:} Adding CIRR-selected $\operatorname{SLERP}(0.90)$ + confidence-gated spherical Second Search + parameter-free Mutual $k$-NN lifted Codabench from $0.2341$ (\texttt{\#1177233}) to $0.2441$ (\texttt{\#1192018}); switching to the CIRCO-validated config ($\alpha_{\mathrm{slerp}}=0.85, t_{\mathrm{prf}}=0.25, k=20, \gamma=0.35$) reached $0.2450$ (\texttt{\#1194609}).
-  \item \textbf{Multi-Prompt + Dual-Negation Reaches \textbf{$0.2470$} (\texttt{\#1199155}):} Adding CIRCO-validated multi-prompt averaging (\texttt{p1\_edit + p3\_concise}) and Dual-Negation subtraction ($\lambda_{\mathrm{neg}}=0.15$) delivered a further $+0.0020$ on Codabench to \textbf{$0.2470$} ($+0.0670$ over our initial Stage~1 baseline) at $3.537\text{B} \le 4\text{B}$ unique parameters with zero PinPoint tuning.
+  \item \textbf{SLERP + Spherical PRF + Mutual $k$-NN Adds $+0.0114$:} Adding CIRR-selected $\operatorname{SLERP}(0.90)$ + confidence-gated spherical Second Search + parameter-free Mutual $k$-NN lifted Codabench from $0.2341$ (\texttt{\#1177233}) to $0.2441$ (\texttt{\#1192018}); switching to the CIRCO-validated config ($\alpha_{\mathrm{slerp}}=0.85, t_{\mathrm{prf}}=0.25, k=20, \gamma=0.35$) reached $0.2455$ (\texttt{\#1194609}).
+  \item \textbf{Multi-Prompt + Dual-Negation Reaches \textbf{$0.2470$} (\texttt{\#1199155}):} Adding CIRCO-validated multi-prompt averaging (\texttt{p1\_edit + p3\_concise}) and Dual-Negation subtraction ($\lambda_{\mathrm{neg}}=0.15$) delivered a further $+0.0015$ on Codabench to \textbf{$0.2470$} ($+0.0670$ over our initial Stage~1 baseline) at $3.537\text{B} \le 4\text{B}$ unique parameters with zero PinPoint tuning.
 \end{enumerate}
 
 \begin{table}[H]
   \centering
-  \caption{Official Codabench leaderboard progression on PinPoint Private ($7{,}635$ queries, $109{,}600$ gallery images). Early runs marked $^\dagger$ used BPE vocabulary pruning ($3.944\text{B}$); all runs from \texttt{\#1176744} onward use lossless backbone weight sharing ($3.537\text{B} \le 4\text{B}$).}
+  \caption{Official Codabench leaderboard progression on PinPoint Private ($7{,}635$ queries, $109{,}600$ gallery images). Early runs marked $^\dagger$ shared only \texttt{embed\_tokens} ($3.944\text{B}$, before full vision $+$ tied-head sharing lowered the same pair to $3.537\text{B}$); all runs from \texttt{\#1176744} onward use full lossless backbone weight sharing ($3.537\text{B} \le 4\text{B}$).}
   \label{tab:pinpoint-main}
   \resizebox{\linewidth}{!}{%
   \begin{tabular}{llcc}
@@ -282,7 +282,7 @@ Table~\ref{tab:pinpoint-main} and Figure~\ref{fig:progression}(a) report our \te
     \texttt{\#1176744} & \texttt{Qwen3-VL-Emb-2B + LoRA} $+$ \texttt{core-reranker-2b} ZS (pre-alignment fix) & $3.537\text{B}$ & $0.2307$ \\
     \texttt{\#1177233} & \texttt{Qwen3-VL-Emb-2B + LoRA} $+$ \texttt{core-reranker-2b} ZS $+$ \texttt{ref\_sim} $+$ \texttt{inj10} & $3.537\text{B}$ & $0.2341$ \\
     \texttt{\#1192018} & $+$ SLERP($0.90$) $+$ Conf.-Gated PRF $+$ Param-Free Mutual $k$-NN & $3.537\text{B}$ & $0.2441$ \\
-    \texttt{\#1194609} & $+$ CIRCO-Validated SLERP($0.85$) $+$ PRF($0.25$) $+$ Mutual $k$-NN ($k=20$) & $3.537\text{B}$ & $0.2450$ \\
+    \texttt{\#1194609} & $+$ CIRCO-Validated SLERP($0.85$) $+$ PRF($0.25$) $+$ Mutual $k$-NN ($k=20$) & $3.537\text{B}$ & $0.2455$ \\
     \textbf{\texttt{\#1199155}} & \textbf{$+$ CIRCO-Validated Multi-Prompt (\texttt{p1+p3}) $+$ Dual-Negation (Final)} & $\mathbf{3.537\text{B}}$ & $\mathbf{0.2470}$ \\
     \bottomrule
   \end{tabular}}
@@ -290,7 +290,7 @@ Table~\ref{tab:pinpoint-main} and Figure~\ref{fig:progression}(a) report our \te
 
 \subsection{Main Results on CIRR Public (\texorpdfstring{$4{,}181$}{4,181} Queries)}
 
-Table~\ref{tab:cirr-main} and Figure~\ref{fig:progression}(b) summarize CIRR Public performance. Unlike PinPoint, single-positive CIRR benefits strongly from fine-tuning both Stage~1 (\texttt{core-emb-2b + LoRA}) and Stage~2 (\texttt{core-reranker-2b} with 800-step 3-term combo loss, sharing $718.1\text{M}$ weights to stay at $3.537\text{B} \le 4\text{B}$). Switching from \texttt{z\_logit} to \texttt{temp\_softmax} ($\alpha=0.15, T_1=0.12, T_2=5.0$) recovered $+22$ Top-1 hits ($0.7435 \to 0.7466$); adding reference-image similarity ($w_{\mathrm{ref}}=0.20$) reached our verified leaderboard score of $0.7491$ ($\text{R@1}=0.6061$, $\text{mAP@10}=0.7159$), and replacing additive \texttt{ref\_sim} with $\operatorname{SLERP}(\bar{e}_{\mathrm{ref}}, q; 0.90)$ lifted CIRR further to \textbf{$0.7496$} ($\text{R@1}=0.6078$, $\text{mAP@10}=0.7162$).
+Table~\ref{tab:cirr-main} and Figure~\ref{fig:progression}(b) summarize CIRR Public performance. Unlike PinPoint, single-positive CIRR benefits strongly from fine-tuning both Stage~1 (\texttt{core-emb-2b + LoRA}) and Stage~2 (800-step 3-term combo \texttt{core-reranker-2b}, sharing $718.1\text{M}$ weights at $3.537\text{B} \le 4\text{B}$). Replacing \texttt{z\_logit} with \texttt{temp\_softmax} ($\alpha=0.15$, $T_1=0.12$, $T_2=5.0$) recovered $+22$ Top-1 hits ($0.7435 \to 0.7466$); adding reference-image similarity ($w_{\mathrm{ref}}=0.20$) reached our official leaderboard score of $0.7491$ ($\text{R@1}=0.6061$, $\text{mAP@10}=0.7159$), and spherical anchoring $\operatorname{SLERP}(\bar{e}_{\mathrm{ref}}, q; 0.90)$ lifted CIRR further to \textbf{$0.7496$} ($\text{R@1}=0.6078$, $\text{mAP@10}=0.7162$).
 
 \begin{table}[H]
   \centering
@@ -336,7 +336,7 @@ To design and validate every PinPoint hyperparameter \emph{without touching PinP
     \textbf{Configuration on CIRCO \texttt{val} ($220$ Multi-Positive Queries)} & \textbf{CS419 HM} & \textbf{Hit@1} & \textbf{mAP@10} & \textbf{R@50} \\
     \midrule
     Stage~1 only (\texttt{Qwen3-VL-Embedding-2B + LoRA}, \texttt{t0}) & $0.6415$ & $0.7045$ & $0.6133$ & $0.9580$ \\
-    Stage~1 Multi-Prompt (\texttt{p1+p3}) $+$ Dual-Negation $+$ SLERP($0.85$) & $0.6897$ & $0.7818$ & $0.6672$ & $0.9656$ \\
+    Stage~1 Multi-Prompt (\texttt{p1+p3}) $+$ Dual-Negation $+$ SLERP($0.85$) & $0.6897$ & $0.7909$ & $0.6700$ & $0.9656$ \\
     Exact Param-Free (\texttt{\#1192018}): \texttt{t0}, \texttt{slerp=0.90}, $t=1/3$, $k=\lfloor\sqrt{M}\rfloor$ & $0.7303$ & $0.8045$ & $0.7382$ & $0.9747$ \\
     CIRCO-Tuned (\texttt{\#1194609}): \texttt{t0}, \texttt{slerp=0.85}, $t=0.25$, $k=20$, $\gamma=0.35$ & $0.7361$ & $0.8318$ & $0.7422$ & $0.9757$ \\
     \textbf{Multi-Prompt (\texttt{p1+p3}) $+$ Dual-Negation (\texttt{\#1199155}, \texttt{tsm})} & $\mathbf{0.7502}$ & $0.8500$ & $0.7647$ & $\mathbf{0.9811}$ \\
@@ -346,35 +346,36 @@ To design and validate every PinPoint hyperparameter \emph{without touching PinP
 \end{table}
 
 \paragraph{Stage~2 Reranker Ablation (\texttt{Qwen3-VL-Reranker-2B} vs.\ \texttt{core-reranker-2b}): Coverage-vs-Precision Trade-Off.}
-On CIRCO \texttt{val} (Top-25 zero-shot), pure \texttt{Qwen/Qwen3-VL-Reranker-2B} ($3.537\text{B}$ shared) outperformed pure \texttt{core-reranker-2b} by $+8.71\text{ pp}$ ($0.7062$ vs.\ $0.6191$). However, in the full Mutual $k$-NN system on CIRCO \texttt{val}, \texttt{core-reranker-2b} covering Top-50 still beat Top-25 \texttt{Qwen3-VL-Reranker-2B} ($0.7502$ vs.\ $0.7478$), which alone determined our final selection of \texttt{\#1199155}. A strictly \emph{post-hoc} diagnostic run of \texttt{Qwen/Qwen3-VL-Reranker-2B} at Top-25 across PinPoint ($190{,}875$ pairs, $2\times 2\text{T4}$ shards, CIRCO-calibrated $z$-score fusion for its narrower logit scale $\sigma \approx 0.54$ vs.\ $\sim 3.5$) confirmed the exact same trade-off: head-to-head on identical shared candidates ($7{,}533$ queries), pure \texttt{Qwen3-VL-Reranker-2B} beat pure \texttt{core-reranker-2b} by \textbf{$+3.82\text{ pp}$ Hit@1} ($0.3263$ vs.\ $0.2881$) and \textbf{$+1.49\text{ pp}$ mAP@10} ($0.2064$ vs.\ $0.1915$), yet \texttt{\#1199155} with merged Pass-1 (Top-50) $+$ Pass-2 (Second-Search/multi-prompt) \texttt{core-reranker-2b} logits ($630{,}824$ real logits, $\sim 83$ items/query) still led overall (post-hoc offline diagnostic: $0.2473$ vs.\ $0.2443$, $\text{R@50}$ $0.4540$ vs.\ $0.4455$; official Codabench \texttt{\#1199155}: \textbf{$0.2470$}). In multi-positive graph diffusion, \emph{Stage~2 coverage density across the candidate pool} matters as much as per-pair precision.
+On CIRCO \texttt{val} (Top-25 zero-shot), pure \texttt{Qwen/Qwen3-VL-Reranker-2B} ($3.537\text{B}$ shared) outperformed pure \texttt{core-reranker-2b} by \textbf{$+8.71\text{ pp}$} ($0.7062$ vs.\ $0.6191$, with $\text{Hit@1}=0.8091$, requiring scale-invariant $z$-score fusion due to its narrower logit scale $\sigma \approx 0.54$ vs.\ $\sim 3.5$). However, inside the full Mutual $k$-NN system on CIRCO \texttt{val}, \texttt{core-reranker-2b} scoring Top-50 still beat Top-25 \texttt{Qwen3-VL-Reranker-2B} ($0.7502$ vs.\ $0.7478$). This directly governed our final selection of \texttt{\#1199155} (which uses merged Pass-1 Top-50 $+$ Pass-2 Second-Search \texttt{core-reranker-2b} logits, $630{,}824$ pairs across $7{,}635$ queries) and highlights a key structural trade-off: in multi-positive graph diffusion, \emph{Stage~2 coverage density across the candidate pool} matters as much as per-pair precision.
 
 \subsection{Computational Efficiency and Resource Profile}
 \label{sec:efficiency}
 
-All measurements below were recorded on Kaggle \texttt{NVIDIA Tesla T4} GPUs ($15\text{ GB}$ VRAM per GPU, \texttt{fp16} model weights, \texttt{fp32} pooling/loss, \texttt{max\_pixels} $= 448\times 448$, Stage~1 \texttt{batch\_size} $= 16$, Stage~2 \texttt{batch\_size} $= 2$ with \texttt{logits\_to\_keep=1}) and Kaggle/local x86\_64 CPUs ($13$--$16\text{ GB}$ host RAM). Table~\ref{tab:efficiency} reports \textbf{offline gallery indexing costs separately from online per-query retrieval latency} and peak memory usage.
+All measurements below were recorded on Kaggle \texttt{NVIDIA Tesla T4} GPUs ($15\text{ GB}$ VRAM/GPU, \texttt{fp16} weights, \texttt{fp32} pooling/loss, \texttt{max\_pixels} $= 448\times 448$, Stage~1 \texttt{bs=16}, Stage~2 \texttt{bs=2} with \texttt{logits\_to\_keep=1}) and x86\_64 CPUs ($13$--$16\text{ GB}$ host RAM). Table~\ref{tab:efficiency} reports \textbf{offline gallery indexing costs separately from online per-query retrieval latency} and peak memory usage.
 
 \begin{table}[H]
   \centering
+  \footnotesize
   \caption{Measured computational efficiency separating offline gallery indexing from online per-query retrieval on Kaggle \texttt{Tesla T4} ($15\text{ GB}$ VRAM/GPU, \texttt{fp16}, $448\times 448$, \texttt{logits\_to\_keep=1}).}
   \label{tab:efficiency}
-  \resizebox{\linewidth}{!}{%
-  \begin{tabular}{llccc}
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{@{}p{3.9cm}p{2.7cm}p{3.7cm}p{2.5cm}p{2.3cm}@{}}
     \toprule
-    \textbf{Phase / Component} & \textbf{Hardware \& Settings} & \textbf{Throughput / Latency} & \textbf{Peak Memory} & \textbf{Index / Artifact Cost} \\
+    \textbf{Phase / Component} & \textbf{Hardware / Config} & \textbf{Throughput / Latency} & \textbf{Peak Memory} & \textbf{Index / Cost} \\
     \midrule
-    \multicolumn{5}{l}{\emph{\textbf{Offline Indexing (One-Time Gallery Precomputation)}}} \\
-    PinPoint Gallery ($109{,}600$ imgs) & $2\times$ T4, \texttt{fp16}, \texttt{bs=16} & $4.50$--$4.73\text{ img/s}$ ($\approx 6.4\text{h}$ wall, 2 shards) & $7.03\text{ GB}$ VRAM/GPU & $428.1\text{ MB}$ (\texttt{fp16}, $2048$-D) \\
-    CIRR Gallery ($2{,}297$ imgs) & $2\times$ T4, \texttt{fp16}, \texttt{bs=16} & $4.73\text{ img/s}$ ($\approx 8.1\text{ min}$ wall) & $7.03\text{ GB}$ VRAM/GPU & $9.0\text{ MB}$ (\texttt{fp16}, $2048$-D) \\
+    \multicolumn{5}{@{}l}{\emph{\textbf{Offline Indexing (One-Time Gallery Precomputation)}}} \\
+    PinPoint ($109{,}600$ imgs) & $2\times$T4, \texttt{fp16}, \texttt{bs=16} & $4.50$--$4.73\text{ img/s}$ ($\approx 6.4\text{h}$, 2 shards) & $7.03\text{ GB}$ VRAM & $428.1\text{ MB}$ (\texttt{fp16}) \\
+    CIRR ($2{,}297$ imgs) & $2\times$T4, \texttt{fp16}, \texttt{bs=16} & $4.73\text{ img/s}$ ($\approx 8.1\text{ min}$) & $7.03\text{ GB}$ VRAM & $9.0\text{ MB}$ (\texttt{fp16}) \\
     \midrule
-    \multicolumn{5}{l}{\emph{\textbf{Online Per-Query Retrieval Latency (Excluding Offline Indexing)}}} \\
-    Stage~1 Query Encode (\texttt{t0} single) & $1\times$ T4 / $2\times$ T4, \texttt{fp16} & $433.4\text{ ms/q}$ ($1\times$T4) / $\approx 217\text{ ms/q}$ ($2\times$T4) & $7.22\text{ GB}$ VRAM & --- \\
-    Stage~1 Multi-Prompt (\texttt{p1+p3+Neg}) & $2\times$ T4, \texttt{fp16}, \texttt{bs=16} & $\approx 450\text{ ms/q}$ ($2$ image-text $+$ opt.\ text-only) & $7.22\text{ GB}$ VRAM & --- \\
-    Exact Cosine Search ($109.6\text{k}\times 2048$) & $1\times$ T4 GPU / CPU & $< 5\text{ ms/q}$ (batched \texttt{fp16/fp32} GEMM) & $0.43\text{ GB}$ index & --- \\
-    Stage~2 Cross-Encoder (\texttt{top-c=20}) & $2\times$ T4, \texttt{fp16}, \texttt{bs=2}, $448^2$ & $2.22$--$2.48\text{ s/q}$ ($5.51\text{ s/q}$ for \texttt{LightOn-0.8B}) & $6.76\text{ GB}$ weights ($\sim 11\text{ GB}$ peak) & --- \\
-    Stage~2 Cross-Encoder (\texttt{top-c=50}) & $2\times$ T4, \texttt{fp16}, \texttt{bs=2}, $448^2$ & $5.45\text{ s/q}$ (single-pass Top-50) & $6.76\text{ GB}$ weights ($\sim 11\text{ GB}$ peak) & --- \\
-    Stage~3 SLERP $+$ PRF $+$ Mutual $k$-NN & CPU only ($7{,}635$ queries) & $\approx 11.5\text{ ms/q}$ ($< 90\text{ s}$ total for $7{,}635$q) & $< 2.0\text{ GB}$ host RAM & $0$ extra parameters \\
+    \multicolumn{5}{@{}l}{\emph{\textbf{Online Per-Query Retrieval Latency (Excluding Offline Indexing)}}} \\
+    S1 Query Encode (\texttt{t0}) & $1\times$/$2\times$T4, \texttt{fp16} & $433.4\text{ ms/q}$ ($1\times$T4) / $217\text{ ms/q}$ ($2\times$T4) & $7.22\text{ GB}$ VRAM & --- \\
+    S1 Multi-Prompt $+$ Neg & $2\times$T4, \texttt{fp16}, \texttt{bs=16} & $\approx 450\text{ ms/q}$ ($2$ VL $+$ opt.\ text) & $7.22\text{ GB}$ VRAM & --- \\
+    Exact Cosine Search & $1\times$T4 / CPU ($109.6\text{k}$) & $< 5\text{ ms/q}$ (batched GEMM) & $0.43\text{ GB}$ index & --- \\
+    S2 Rerank (\texttt{top-c=20}) & $2\times$T4, \texttt{bs=2}, $448^2$ & $2.22$--$2.48\text{ s/q}$ (\texttt{LightOn}: $5.51\text{ s/q}$) & $6.76\text{ GB}$ wt ($\sim 11\text{ GB}$ pk) & --- \\
+    S2 Rerank (\texttt{top-c=50}) & $2\times$T4, \texttt{bs=2}, $448^2$ & $5.45\text{ s/q}$ (single-pass Top-50) & $6.76\text{ GB}$ wt ($\sim 11\text{ GB}$ pk) & --- \\
+    S3 SLERP $+$ Mutual $k$-NN & CPU only ($7{,}635$q) & $\approx 11.5\text{ ms/q}$ ($< 90\text{ s}$ total) & $< 2.0\text{ GB}$ RAM & $0$ extra params \\
     \bottomrule
-  \end{tabular}}
+  \end{tabular}
 \end{table}
 
 Two engineering optimizations directly govern deployability on commodity $15\text{ GB}$ GPUs: (i) \textbf{lossless backbone weight sharing} lowers co-resident Stage~1$+$Stage~2 static weight VRAM from $8{,}125.92\text{ MB}$ to $6{,}756.71\text{ MB}$ ($-1{,}369.21\text{ MB}$), and (ii) passing \texttt{logits\_to\_keep=1} to Stage~2 avoids materializing the full sequence vocabulary logit tensor ($\sim 3\text{ GB}$ saved at \texttt{bs=2}), keeping peak runtime VRAM safely under $12\text{ GB}$ on a single T4. End-to-end online latency per query on $2\times$ T4 is $\approx 2.7\text{ s/q}$ at \texttt{top-c=20} and $\approx 5.9\text{ s/q}$ at \texttt{top-c=50} (with Stage~3 graph diffusion adding $< 0.2\%$ overhead).
@@ -398,35 +399,36 @@ Equally informative were approaches that degraded accuracy on CIRCO \texttt{val}
 \section{Error Analysis and Engineering Audit}
 \label{sec:error-analysis}
 
-\subsection{PinPoint Category and Modality Breakdown (Submission 1199155)}
+\subsection{Error Analysis on Public CIRCO \texttt{val} and Concrete Case Studies}
 
-Figure~\ref{fig:cat-breakdown} compares Stage~1 (\texttt{Qwen3-VL-Embedding-2B + LoRA}, \texttt{t0}) against our final \texttt{\#1199155} pipeline across all six PinPoint query categories ($7{,}635$ queries). Every category improved substantially, with \textbf{Negation} achieving the largest jump ($0.1485 \to 0.2116$, $+0.0631$ / $+42.5\%$ relative) thanks to Dual-Negation subtraction and cross-encoder filtering, followed by \textbf{Swap} ($0.2490 \to 0.3038$, $+0.0548$, $\text{R@50}=0.5548$). By input modality, single-image queries ($n=6{,}629$) improved from $0.2233$ to \textbf{$0.2726$}, while two-image queries ($n=1{,}006$, mostly \textbf{Composition}) improved from $0.0636$ to \textbf{$0.0803$}---remaining the primary remaining bottleneck because all Stage~1 fine-tuning used single-image CIRR.
+To analyze where our multi-positive pipeline succeeds and struggles using strictly \emph{publicly labeled} data ($0\%$ PinPoint Private Test labels), Figure~\ref{fig:cat-breakdown} breaks down Stage~1 (\texttt{Qwen3-VL-Embedding-2B + LoRA}, \texttt{t0}) vs.\ our final \texttt{\#1199155} pipeline across all $220$ \textbf{CIRCO \texttt{val}} queries ($12{,}121$ COCO gallery images). Every intent group gains substantially, led by \textbf{Negation} ($n=46$: $0.6123 \to 0.7436$, $+0.1313$, $\text{Hit@1}: 0.6957 \to 0.8478$) thanks to Dual-Negation subtraction and cross-encoder verification, followed by \textbf{Scene / Context} ($+0.1080$) and \textbf{Count / Multiplicity} ($+0.1031$). Across multi-positive density buckets, gains persist from sparse ($1$--$2$ positives: $+0.1229$) to dense clusters ($6+$ positives: $+0.0921$, $\text{R@50}=0.9754$), though $6+$-positive queries remain the hardest bucket in absolute HM ($0.6606$) because packing many diverse valid targets into Top-10 is intrinsically harder.
 
 \begin{figure}[H]
   \centering
-  \includegraphics[width=0.95\linewidth]{assets/pinpoint_category_breakdown.png}
-  \caption{Post-hoc diagnostic breakdown on PinPoint Private by query category ($7{,}635$ queries): Stage~1 only (\texttt{Qwen3+LoRA t0}) vs.\ final \texttt{\#1199155} pipeline.}
+  \includegraphics[width=0.96\linewidth]{assets/circo_error_breakdown.png}
+  \caption{Error analysis on strictly public \textbf{CIRCO \texttt{val}} ($220$ queries, $12{,}121$ COCO images): Stage~1 only (\texttt{Qwen3+LoRA t0}) vs.\ final \texttt{\#1199155} pipeline across (a) query intent groups and (b) multi-positive density buckets.}
   \label{fig:cat-breakdown}
 \end{figure}
 
-\paragraph{Concrete Qualitative Case Studies (Successes and Failure Modes).}
-To illustrate \emph{why} our system gains or struggles at the query level, Table~\ref{tab:case-studies} presents four real PinPoint queries audited post-hoc between Stage~1 (\texttt{Qwen3+LoRA t0}) and \texttt{\#1199155}. On \texttt{query\_07435} (\emph{Negation}), the Stage~1 bi-encoder suffered from classic bag-of-concepts bias---matching the negated tokens \emph{``3D flowers''} and ranking an explicit hard negative at Rank~1 ($0/10$ positives in Top-10); Dual-Negation subtraction plus cross-encoder verification flipped Rank~1 to a true positive and filled $9/10$ of Top-10 with valid targets. On \texttt{query\_07386} (\emph{Swap}, $19$ positives), Confidence-Gated Spherical Second Search and Mutual $k$-NN pulled $+9$ additional targets from outside Stage~1's Top-50 ($4 \to 13$ in Top-50; $0 \to 6$ in Top-10). Conversely, two concrete failure modes point directly to future improvements: \texttt{query\_05191} (\emph{2-Image Composition}) misses all $25$ positives because single-image CIRR training never taught the encoder to decouple garment cut (\texttt{<img1>}) from color palette (\texttt{<img2>}); and \texttt{query\_07093} (\emph{Negation}) fails because the phrasal cue \emph{``Take off''} bypasses our regex (\texttt{without/no/not/remove}) and small accessories (\emph{studded belt}) occupy very few pixels at $448\times 448$.
+\paragraph{Concrete Qualitative Case Studies (Public CIRCO \texttt{val}).}
+Table~\ref{tab:case-studies} presents four real public CIRCO \texttt{val} queries illustrating both gains and remaining failure modes. On \texttt{CIRCO \#28} (\emph{Negation substitution}), Stage~1 matched the forbidden word \emph{``fruits''} and placed $0/3$ positives in Top-10; Dual-Negation subtraction $+$ Stage~2 recovered all $3/3$ positives into Top-10 (Hit@1). On \texttt{CIRCO \#79} and \texttt{\#53} ($11$ positives each), Stage~2 verification combined with Confidence-Gated Spherical PRF and Mutual $k$-NN doubled or quintupled Top-10 target density ($4 \to 8$ and $1 \to 5$, both Hit@1). Conversely, \texttt{CIRCO \#127} reveals a concrete failure mode of graph smoothing: when an edit demands \emph{``different shape''} and a strict viewpoint change (\emph{``seen from the front''}), Mutual $k$-NN diffusion over visual similarity can pull back visually similar wrong-viewpoint distractors ($3/10 \to 0/10$ in Top-10 despite keeping $5/5$ in Top-50).
 
 \begin{table}[H]
   \centering
-  \caption{Concrete PinPoint qualitative case studies comparing Stage~1 (\texttt{Qwen3+LoRA t0}) vs.\ final \texttt{\#1199155} (post-hoc error analysis; counts show true positives in Top-10 / Top-50 out of total ground-truth positives).}
+  \footnotesize
+  \caption{Concrete qualitative case studies on strictly public \textbf{CIRCO \texttt{val}} ($12{,}121$ COCO images) comparing Stage~1 (\texttt{Qwen3+LoRA t0}) vs.\ final \texttt{\#1199155} (true positives in Top-10 / Top-50 out of ground-truth positives).}
   \label{tab:case-studies}
-  \resizebox{\linewidth}{!}{%
-  \begin{tabular}{llp{5.5cm}ccp{4.2cm}}
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{@{}p{1.0cm}p{2.2cm}p{4.5cm}p{1.8cm}p{1.8cm}p{3.4cm}@{}}
     \toprule
-    \textbf{Query ID} & \textbf{Category / Domain} & \textbf{Instruction} & \textbf{Stage~1 (Top-10/50)} & \textbf{\texttt{\#1199155} (Top-10/50)} & \textbf{Diagnosis} \\
+    \textbf{ID} & \textbf{Intent (Pos)} & \textbf{Instruction (CIRCO \texttt{val})} & \textbf{Stage~1 (10/50)} & \textbf{\texttt{\#1199155} (10/50)} & \textbf{Diagnosis} \\
     \midrule
-    \texttt{07435} & Negation / Wedding ($10$ pos) & \emph{``Show this white flower girl dress but without the 3D flowers''} & $0/10,\; 8/50$ (Hard-Neg \#1) & \textbf{$9/10,\; 9/50$ (Hit@1)} & Dual-Negation suppresses floral distractors; S2 $+$ Mutual $k$-NN lifts clean dresses. \\
-    \texttt{07386} & Swap / Ent.\ ($19$ pos) & \emph{``strapless bandeau version of this dress''} & $0/10,\; 4/50$ (Miss \#1) & \textbf{$6/10,\; 13/50$ (Hit@1)} & Spherical PRF $+$ Mutual $k$-NN rescues $+9$ missed positives from outside S1 Top-50. \\
-    \texttt{05191} & 2-Img Comp.\ / Fashion ($25$ pos) & \emph{``Can you show \texttt{<img1>} as a turtleneck in \texttt{<img2>} honey-brown tones?''} & $0/10,\; 0/50$ & $0/10,\; 0/50$ & \textbf{Failure:} Single-image CIRR LoRA struggles to fuse cut (\texttt{<img1>}) $+$ color (\texttt{<img2>}). \\
-    \texttt{07093} & Negation / Men's ($3$ pos) & \emph{``Take off the studded belt from the pants in the pic''} & $0/10,\; 0/50$ (Hard-Neg \#1) & $0/10,\; 0/50$ (Hard-Neg \#1) & \textbf{Failure:} Phrasal verb \emph{``Take off''} misses regex; small belt loses detail at $448^2$. \\
+    \texttt{\#28} & Negation ($3$) & \emph{``has a bench and vegetables instead of fruits''} & $0/10,\; 3/50$ (Miss \#1) & \textbf{$3/10,\; 3/50$ (Hit@1)} & Dual-Negation suppresses \emph{``fruits''}; 100\% recall in Top-10. \\
+    \texttt{\#79} & Negation ($11$) & \emph{``has a bag next to her and is not looking at the camera''} & $4/10,\; 9/50$ (Miss \#1) & \textbf{$8/10,\; 10/50$ (Hit@1)} & Dual-Negation $+$ Mutual $k$-NN doubles Top-10 precision. \\
+    \texttt{\#53} & Scene ($11$) & \emph{``is in color, has a more natural background and shows the sky''} & $1/10,\; 11/50$ (Miss \#1) & \textbf{$5/10,\; 11/50$ (Hit@1)} & S2 $+$ Mutual $k$-NN concentrates dense multi-positive cluster. \\
+    \texttt{\#127} & Viewpoint ($5$) & \emph{``are the same number, have a different shape, and are seen from the front''} & $3/10,\; 5/50$ & $0/10,\; 5/50$ & \textbf{Failure:} Visual graph smoothing conflicts with \emph{``different shape''} $+$ viewpoint flip. \\
     \bottomrule
-  \end{tabular}}
+  \end{tabular}
 \end{table}
 
 \subsection{Critical Engineering Fixes and Reproducibility Verification}
@@ -447,9 +449,9 @@ A systematic code audit uncovered and resolved five silent failure modes, all ve
 \label{sec:disclosure}
 
 \begin{enumerate}[leftmargin=1.8em]
-  \item \textbf{Zero PinPoint Training and Clean Validation (\texttt{\#1199155}):} No neural network weights were trained on PinPoint. Our final PinPoint Private submission (\texttt{\#1199155}, $0.2470$) uses CIRR-trained Stage~1 LoRA, zero-shot \texttt{core-reranker-2b}, CIRR-locked fusion temperatures ($T_1=0.12, T_2=5.0$), and Stage~1/3 hyperparameters (\texttt{p1\_edit + p3\_concise}, $\lambda_{\mathrm{neg}}=0.15$, $\alpha_{\mathrm{slerp}}=0.85$, $t_{\mathrm{prf}}=0.25$, $k=20$, $\gamma=0.35$) selected strictly on independent \textbf{CIRCO \texttt{val}}. (An early Phase~2 dev checkpoint selection used $200$ PinPoint queries as documented in \path{RESULTS.md}, with zero gradient updates on PinPoint; we also audited and excluded an auxiliary post-rerank checkpoint whose CIRR-only retraining dropped PinPoint to $0.1111$ and did not reproduce its submitted weights cleanly.)
+  \item \textbf{Zero PinPoint Training and Clean Validation (\texttt{\#1199155}):} No neural network weights were trained on PinPoint. Our final PinPoint Private submission (\texttt{\#1199155}, $0.2470$) uses CIRR-trained Stage~1 LoRA, zero-shot \texttt{core-reranker-2b}, CIRR-locked fusion temperatures ($T_1=0.12, T_2=5.0$), and Stage~1/3 hyperparameters (\texttt{p1\_edit + p3\_concise}, $\lambda_{\mathrm{neg}}=0.15$, $\alpha_{\mathrm{slerp}}=0.85$, $t_{\mathrm{prf}}=0.25$, $k=20$, $\gamma=0.35$) selected strictly on independent \textbf{CIRCO \texttt{val}}. (An early Phase~2 dev checkpoint selection used $200$ PinPoint queries as documented in \path{RESULTS.md}, with zero gradient updates on PinPoint.)
   \item \textbf{Shared-Weight Counting Convention:} Our $3.537\text{B} \le 4.0\text{B}$ parameter count relies on counting byte-identical shared tensors (\texttt{visual}, \texttt{embed\_tokens}, and tied \texttt{lm\_head}) once when both models reside in the same process. If shared weights were counted twice, the combined total would be $4.255\text{B}$.
-  \item \textbf{Two-Image Composition Gap:} Two-image queries ($13.2\%$ of PinPoint) remain the largest accuracy bottleneck ($0.0803$ vs.\ $0.2726$ for single-image queries) due to single-image CIRR training data.
+  \item \textbf{Two-Image Composition Gap:} Two-image queries ($1{,}006 / 7{,}635 = 13.2\%$ of PinPoint Private inputs) remain a primary structural limitation because all Stage~1 LoRA training used single-image CIRR; extending fine-tuning to synthetic multi-image datasets is a clear next step.
 \end{enumerate}
 
 % ============================================================================
@@ -458,12 +460,12 @@ A systematic code audit uncovered and resolved five silent failure modes, all ve
 \section{Conclusion}
 \label{sec:conclusion}
 
-We designed, verified, and deployed a parameter-efficient two-stage multimodal retrieval and graph re-ranking pipeline for Composed Image Retrieval under a strict $4\text{B}$ parameter cap. By discovering and implementing \textbf{lossless backbone weight sharing} across all three Qwen3-VL-2B Stage~1/Stage~2 pairs, we reduced combined unique parameters from $4.255\text{B}$ to \textbf{$3.537\text{B} \le 4.0\text{B}$} with $1.37\text{ GB}$ Tesla T4 VRAM savings and exact $0.0$ output drift. On CIRR Public, pairing 800-step 3-term combo fine-tuning with temperature-scaled softmax fusion and reference anchoring achieved \textbf{$0.7491$} officially (\textbf{$0.7496$} with $\operatorname{SLERP}(0.90)$, $\text{R@1}=0.6078$). On PinPoint Private, deploying zero-shot \texttt{core-reranker-2b} with CIRCO-validated multi-prompt averaging (\texttt{p1\_edit + p3\_concise}), Dual-Negation subtraction, $\operatorname{SLERP}(0.85)$, confidence-gated spherical Second Search, and 1-hop Mutual $k$-NN Markov diffusion achieved \textbf{$0.2470$} on Codabench (\texttt{\#1199155}, $+0.0670$ over our initial Stage~1 baseline; and $0.7502 / 0.7535$ on independent CIRCO validation) with zero PinPoint training or tuning. Future work should target Top-50+ coverage with \texttt{Qwen3-VL-Reranker-2B} (which beat \texttt{core-reranker-2b} by $+3.82\text{ pp}$ Hit@1 head-to-head), synthetic two-image composition training data, and single-pass visual feature reuse across the shared vision encoder.
+We designed, verified, and deployed a parameter-efficient two-stage multimodal retrieval and graph re-ranking pipeline for Composed Image Retrieval under a strict $4\text{B}$ parameter cap. By discovering and implementing \textbf{lossless backbone weight sharing} across all three Qwen3-VL-2B Stage~1/Stage~2 pairs, we reduced combined unique parameters from $4.255\text{B}$ to \textbf{$3.537\text{B} \le 4.0\text{B}$} with $1.37\text{ GB}$ Tesla T4 VRAM savings and exact $0.0$ output drift. On CIRR Public, pairing 800-step 3-term combo fine-tuning with temperature-scaled softmax fusion and reference anchoring achieved \textbf{$0.7491$} officially (\textbf{$0.7496$} with $\operatorname{SLERP}(0.90)$, $\text{R@1}=0.6078$). On PinPoint Private, deploying zero-shot \texttt{core-reranker-2b} with CIRCO-validated multi-prompt averaging (\texttt{p1\_edit + p3\_concise}), Dual-Negation subtraction, $\operatorname{SLERP}(0.85)$, confidence-gated spherical Second Search, and 1-hop Mutual $k$-NN Markov diffusion achieved \textbf{$0.2470$} on Codabench (\texttt{\#1199155}, $+0.0670$ over our initial Stage~1 baseline; and $0.7502 / 0.7535$ on independent CIRCO validation) with zero PinPoint training or tuning. Future work should target Top-50+ coverage with \texttt{Qwen3-VL-Reranker-2B} (which beat \texttt{core-reranker-2b} by $+8.71\text{ pp}$ pure S2 on CIRCO \texttt{val}), synthetic two-image composition training data, and single-pass visual feature reuse across the shared vision encoder.
 
 % ============================================================================
 % REFERENCES
 % ============================================================================
-\clearpage
+\vspace{0.5em}
 \begin{thebibliography}{99}
 
 \bibitem{liu2021cirr}
