@@ -209,7 +209,9 @@ class Qwen3VLRetriever(nn.Module):
             processor.tokenizer.padding_side = "left"
         model = AutoModel.from_pretrained(model_name, torch_dtype=dtype, trust_remote_code=True).to(target_device)
         if lora_adapter:
+            from ml.pipeline import guard_peft_torchao
             from peft import PeftModel
+            guard_peft_torchao()
             model = PeftModel.from_pretrained(model, str(lora_adapter)).merge_and_unload().to(target_device)
         return cls(
             model, processor, embed_dim=embed_dim,

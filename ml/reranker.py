@@ -79,7 +79,9 @@ class Qwen3VLReranker(nn.Module):
                 model_name, torch_dtype=dtype, trust_remote_code=True
             ).to(target_device)
         if lora_path:
+            from ml.pipeline import guard_peft_torchao
             from peft import PeftModel
+            guard_peft_torchao()
             model = PeftModel.from_pretrained(model, lora_path).merge_and_unload()
         if prune_vocab:
             prune_qwen_reranker_vocab(model, processor, keep_bpe_tokens=prune_vocab)
@@ -209,7 +211,9 @@ class LightOnListwiseReranker(nn.Module):
             model_name, torch_dtype=dtype, trust_remote_code=True
         ).to(target_device)
         if lora_path:
+            from ml.pipeline import guard_peft_torchao
             from peft import PeftModel
+            guard_peft_torchao()
             model = PeftModel.from_pretrained(model, lora_path).merge_and_unload()
         model.eval()
         return cls(model, processor, window_size=window_size, stride=stride)

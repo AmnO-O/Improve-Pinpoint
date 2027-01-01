@@ -547,7 +547,9 @@ def main():
     lora_alpha = args.lora_alpha if args.lora_alpha is not None else args.lora_r * 2
     targets = OFFICIAL_QWEN3_LORA_TARGETS if args.official_targets else None
     if args.resume_from:
+        from ml.pipeline import guard_peft_torchao
         from peft import PeftModel
+        guard_peft_torchao()
         raw_model = PeftModel.from_pretrained(base_model, args.resume_from, is_trainable=True)
         if hasattr(raw_model, "enable_input_require_grads"):
             raw_model.enable_input_require_grads()

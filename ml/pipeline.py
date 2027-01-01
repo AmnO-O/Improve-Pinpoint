@@ -5,6 +5,20 @@ from pathlib import Path
 import torch
 
 
+def guard_peft_torchao() -> None:
+    """Prevent PEFT from crashing on Kaggle images with preinstalled torchao<0.16 when torchao is unused."""
+    import peft.import_utils as piu
+    try:
+        piu.is_torchao_available()
+    except ImportError:
+        piu.is_torchao_available = lambda: False
+        try:
+            import peft.tuners.lora.torchao as plt_ao
+            plt_ao.is_torchao_available = lambda: False
+        except Exception:
+            pass
+
+
 def _batches(items, batch_size):
     for offset in range(0, len(items), batch_size):
         yield items[offset:offset + batch_size]

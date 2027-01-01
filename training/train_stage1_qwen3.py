@@ -30,8 +30,10 @@ OFFICIAL_QWEN3_LORA_TARGETS = ["q_proj", "v_proj", "k_proj", "up_proj", "down_pr
 
 def apply_qwen3_lora(model, r: int = 16, lora_alpha: int = 32, lora_dropout: float = 0.05, target_modules=None):
     """Freeze vision tower and attach PEFT LoRA adapters only to LLM projection/MLP layers."""
+    from ml.pipeline import guard_peft_torchao
     from peft import LoraConfig, TaskType, get_peft_model
 
+    guard_peft_torchao()
     for name, param in model.named_parameters():
         param.requires_grad_(False)
 
