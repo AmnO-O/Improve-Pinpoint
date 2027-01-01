@@ -8,6 +8,7 @@
 \usepackage{microtype}
 \usepackage{amsmath,amssymb,amsthm}
 \usepackage{booktabs}
+\usepackage{array}
 \usepackage{multirow}
 \usepackage{graphicx}
 \usepackage{subcaption}
@@ -359,7 +360,7 @@ All measurements below were recorded on Kaggle \texttt{NVIDIA Tesla T4} GPUs ($1
   \caption{Measured computational efficiency separating offline gallery indexing from online per-query retrieval on Kaggle \texttt{Tesla T4} ($15\text{ GB}$ VRAM/GPU, \texttt{fp16}, $448\times 448$, \texttt{logits\_to\_keep=1}).}
   \label{tab:efficiency}
   \setlength{\tabcolsep}{4pt}
-  \begin{tabular}{@{}p{3.9cm}p{2.7cm}p{3.7cm}p{2.5cm}p{2.3cm}@{}}
+  \begin{tabular}{@{} >{\raggedright\arraybackslash}p{3.8cm} >{\raggedright\arraybackslash}p{2.7cm} >{\raggedright\arraybackslash}p{3.8cm} >{\raggedright\arraybackslash}p{2.5cm} >{\raggedright\arraybackslash}p{2.3cm} @{}}
     \toprule
     \textbf{Phase / Component} & \textbf{Hardware / Config} & \textbf{Throughput / Latency} & \textbf{Peak Memory} & \textbf{Index / Cost} \\
     \midrule
@@ -419,7 +420,7 @@ Table~\ref{tab:case-studies} presents four real public CIRCO \texttt{val} querie
   \caption{Concrete qualitative case studies on strictly public \textbf{CIRCO \texttt{val}} ($12{,}121$ COCO images) comparing Stage~1 (\texttt{Qwen3+LoRA t0}) vs.\ final \texttt{\#1199155} (true positives in Top-10 / Top-50 out of ground-truth positives).}
   \label{tab:case-studies}
   \setlength{\tabcolsep}{4pt}
-  \begin{tabular}{@{}p{1.0cm}p{2.2cm}p{4.5cm}p{1.8cm}p{1.8cm}p{3.4cm}@{}}
+  \begin{tabular}{@{} >{\raggedright\arraybackslash}p{0.9cm} >{\raggedright\arraybackslash}p{2.1cm} >{\raggedright\arraybackslash}p{4.6cm} >{\raggedright\arraybackslash}p{1.85cm} >{\raggedright\arraybackslash}p{1.85cm} >{\raggedright\arraybackslash}p{3.4cm} @{}}
     \toprule
     \textbf{ID} & \textbf{Intent (Pos)} & \textbf{Instruction (CIRCO \texttt{val})} & \textbf{Stage~1 (10/50)} & \textbf{\texttt{\#1199155} (10/50)} & \textbf{Diagnosis} \\
     \midrule
