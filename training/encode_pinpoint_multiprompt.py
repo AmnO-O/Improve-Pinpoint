@@ -104,7 +104,7 @@ def _worker(rank: int, world_size: int, model_name: str, lora_dir: str | None,
 def main():
     ap = argparse.ArgumentParser(description="Encode CIRCO-validated multi-prompt & Dual-Negation queries for PinPoint")
     ap.add_argument("--data-dir", required=True, help="Directory containing queries.csv and images.csv")
-    ap.add_argument("--model", default="Qwen/Qwen3-VL-Embedding-2B")
+    ap.add_argument("--model", "--model-name", dest="model", default="Qwen/Qwen3-VL-Embedding-2B")
     ap.add_argument("--lora-adapter", default=None, help="Path to CIRR-trained Stage 1 LoRA adapter directory")
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--out-file", required=True, help="Output .pt cache path (e.g. pp_qwen3_multiprompt_q.pt)")

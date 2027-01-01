@@ -86,17 +86,18 @@ torchrun --nproc_per_node=2 -m training.train_stage1_qwen3 \
   --model-name Qwen/Qwen3-VL-Embedding-2B --cirr-root /path/to/cirr --output-dir checkpoints/qwen3_s1_lora
 
 # Step B (Encode 109,600 PinPoint gallery images across 2 shards on 2x T4; --encode-queries on shard 0):
-python -m training.encode_pinpoint_private_s1 --data-dir /path/to/pinpoint_csvs \
+python -m training.encode_pinpoint_private_s1 --model-name Qwen/Qwen3-VL-Embedding-2B --data-dir /path/to/pinpoint_csvs \
   --lora-adapter checkpoints/qwen3_s1_lora/best_adapter --shard-idx 0 --num-shards 2 --encode-queries --out-file pp_qwen3_s1_part0.pt
-python -m training.encode_pinpoint_private_s1 --data-dir /path/to/pinpoint_csvs \
+python -m training.encode_pinpoint_private_s1 --model-name Qwen/Qwen3-VL-Embedding-2B --data-dir /path/to/pinpoint_csvs \
   --lora-adapter checkpoints/qwen3_s1_lora/best_adapter --shard-idx 1 --num-shards 2 --out-file pp_qwen3_s1_part1.pt
 
 # Step C (Encode CIRCO-validated multi-prompt p1_edit + p3_concise & Dual-Negation phrases):
-python -m training.encode_pinpoint_multiprompt --data-dir /path/to/pinpoint_csvs \
+python -m training.encode_pinpoint_multiprompt --model-name Qwen/Qwen3-VL-Embedding-2B --data-dir /path/to/pinpoint_csvs \
   --lora-adapter checkpoints/qwen3_s1_lora/best_adapter --out-file pp_qwen3_multiprompt_q.pt
 
 # Step D (Zero-shot Stage 2 core-reranker-2b + SLERP + Spherical Second Search + Mutual k-NN):
-# Omit --s2-cache to run live GPU reranking, or pass precomputed Stage 2 shard caches to reproduce #1199155 byte-for-byte:
+# Omit --s2-cache to run live GPU reranking (use --num-shards 2 --shard-idx 0/1 on Kaggle's 12h session limit),
+# or pass precomputed Stage 2 shard caches to reproduce #1199155 byte-for-byte on CPU in ~60s:
 python -m training.rerank_pinpoint_private_s2 \
   --data-dir /path/to/pinpoint_csvs \
   --s1-part0 pp_qwen3_s1_part0.pt --s1-part1 pp_qwen3_s1_part1.pt \
@@ -118,14 +119,17 @@ torchrun --nproc_per_node=2 -m training.train_stage1_qwen3 \
 torchrun --nproc_per_node=2 -m training.train_stage2_qwen3_lce \
   --stage1-model Alibaba-NLP/core-emb-2b --stage1-lora checkpoints/core_emb_lora/best_adapter \
   --model-name Alibaba-NLP/core-reranker-2b --cirr-root /path/to/cirr \
+  --mine-max-queries 0 --num-negatives 5 --skip-top-k 10 \
+  --lora-r 16 --lora-alpha 32 --official-targets --grad-accum 16 --lr 2e-5 \
   --steps 800 --loss-mode combo --clean-cirr-group --balance-classes --out-dir checkpoints/core_s2_combo800
 
-# Run CIRR Public evaluation & submission export (temp_softmax alpha=0.15, T1=0.12, T2=5.0):
+# Run CIRR Public evaluation & submission export (Top-50, temp_softmax alpha=0.15, T1=0.12, T2=5.0):
+# Use --slerp-alpha 0.90 for 0.7496 (or omit --slerp-alpha and add --ref-weight 0.20 for 0.7491 LB):
 python -m training.predict_cirr_public \
   --public-source /path/to/cirr-public-data.zip --image-root /path/to/cirr \
   --model-name Alibaba-NLP/core-emb-2b --lora-adapter checkpoints/core_emb_lora/best_adapter --rerank \
   --reranker-model Alibaba-NLP/core-reranker-2b --reranker-lora checkpoints/core_s2_combo800/best_adapter \
-  --fusion-mode temp_softmax --alpha 0.15 --t1 0.12 --t2 5.0 --out-dir outputs/cirr_public
+  --top-c 50 --fusion-mode temp_softmax --alpha 0.15 --t1 0.12 --t2 5.0 --slerp-alpha 0.90 --out-dir outputs/cirr_public
 ```
 
 ### 5. Compile the Final LaTeX Report

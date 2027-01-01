@@ -985,3 +985,13 @@ def test_slerp_and_dual_negation_postprocess():
     from training.encode_pinpoint_multiprompt import extract_neg_phrase
     assert extract_neg_phrase("red dress without sleeves, no logos") == "sleeves, logos"
     assert extract_neg_phrase("make it brighter") == ""
+
+    # Live Stage 2 candidate selection (_compute_s1_top_k) respects SLERP + Dual-Negation
+    from training.rerank_pinpoint_private_s2 import _compute_s1_top_k
+    p_raw, _ = _compute_s1_top_k(queries, q_emb, g_ids, g_emb, failed_g=set(), k=3, device="cpu")
+    p_upg, _ = _compute_s1_top_k(
+        queries, q_emb, g_ids, g_emb, failed_g=set(), k=3, device="cpu",
+        slerp_alpha=0.85, neg_embs={0: torch.tensor([0.0, 0.0, 1.0])}, neg_weight=0.5,
+    )
+    assert p_raw["q0"][0] == "other"
+    assert p_upg["q0"][0] == "pos" and "ref" not in p_upg["q0"]

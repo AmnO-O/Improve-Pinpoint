@@ -8,7 +8,7 @@ import zipfile
 import torch
 
 from ml.config import Qwen3ModelConfig, RerankerConfig
-from ml.pipeline import fuse_and_rerank
+from ml.pipeline import fuse_and_rerank, slerp_embeddings
 from ml.reranker import load_stage2_reranker
 from ml.retriever import Qwen3VLRetriever, VectorSearch
 from training.datasets.cirr import load_cirr
@@ -102,6 +102,8 @@ def main():
     parser.add_argument("--fusion-mode", choices=("temp_softmax", "z_logit"), default="temp_softmax")
     parser.add_argument("--t1", type=float, default=0.12)
     parser.add_argument("--t2", type=float, default=5.0)
+    parser.add_argument("--slerp-alpha", type=float, default=None, help="Optional SLERP reference anchoring alpha (e.g. 0.90 for 0.7496 on CIRR)")
+    parser.add_argument("--ref-weight", type=float, default=0.0, help="Optional reference-image cosine similarity weight in Stage 3 fusion (e.g. 0.20 for 0.7491 LB)")
     parser.add_argument("--fusion-weights", default=None, help="Optional 5 comma-separated weights: w_z1,w_z2,w_rrf_s1,w_raw_s1,w_raw_s2_logit")
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
@@ -121,10 +123,12 @@ def main():
 
     qcfg = Qwen3ModelConfig(name=args.model_name) if args.model_name else Qwen3ModelConfig()
     num_gpus = torch.cuda.device_count() if torch.device(args.device).type == "cuda" else 0
+    g_ids, g_emb = None, None
     cache_path = Path(args.stage1_cache) if args.stage1_cache else None
     if cache_path and cache_path.is_file():
         cached = torch.load(cache_path, map_location="cpu", weights_only=True)
         predictions, scores_map, s1_params = cached["preds"], cached["scores"], cached.get("stage1_params", 2127532032)
+        g_ids, g_emb = cached.get("g_ids"), cached.get("g_emb")
         g_sample = next(iter(data.gallery))
         g_prefix = g_sample.rsplit(":", 1)[0] + ":" if ":" in g_sample else ""
         q_sample = data.queries[0].query_id
@@ -172,6 +176,20 @@ def main():
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
+        if args.slerp_alpha is not None:
+            g_id2idx = {gid: idx for idx, gid in enumerate(g_ids)}
+            g_norm = g_emb.float()
+            g_norm = g_norm / (g_norm.norm(dim=-1, keepdim=True) + 1e-6)
+            q_anchored = []
+            for qi, q in enumerate(data.queries):
+                r_idxs = [g_id2idx[r] for r in q.reference_ids if r in g_id2idx]
+                if r_idxs:
+                    r_mean = g_norm[r_idxs].mean(dim=0, keepdim=True)
+                    q_anchored.append(slerp_embeddings(r_mean, q_emb[qi:qi + 1], float(args.slerp_alpha)).squeeze(0))
+                else:
+                    q_anchored.append(q_emb[qi].float())
+            q_emb = torch.stack(q_anchored, dim=0).to(dtype=g_emb.dtype)
+
         search = VectorSearch(g_ids, g_emb.to(args.device))
         ranked_ids, ranked_scores = search.search(
             q_emb.to(args.device), k=50, exclude_ids=[set(q.reference_ids) for q in data.queries]
@@ -180,7 +198,7 @@ def main():
         scores_map = {q.query_id: s for q, s in zip(data.queries, ranked_scores)}
         if cache_path:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
-            torch.save({"preds": predictions, "scores": scores_map, "stage1_params": s1_params}, cache_path)
+            torch.save({"preds": predictions, "scores": scores_map, "stage1_params": s1_params, "g_ids": g_ids, "g_emb": g_emb.cpu()}, cache_path)
 
     s1_metrics = evaluate_predictions(predictions, data.queries, ks=(1, 5, 10, 25, 50)) if args.cirr_val_root else None
     s2_params, rerank_secs = 0, 0.0
@@ -216,9 +234,23 @@ def main():
                 )
         rerank_secs = time.perf_counter() - t0
         fusion_weights = [float(x) for x in args.fusion_weights.split(",")] if args.fusion_weights else None
-        predictions = {
-            q.query_id: fuse_and_rerank(
-                predictions[q.query_id][:rcfg.top_c],
+        g_norm_cpu, g_id2idx = (None, {})
+        if float(args.ref_weight) != 0.0 and g_emb is not None and g_ids is not None:
+            g_id2idx = {gid: idx for idx, gid in enumerate(g_ids)}
+            g_norm_cpu = g_emb.float()
+            g_norm_cpu = g_norm_cpu / (g_norm_cpu.norm(dim=-1, keepdim=True) + 1e-6)
+        fused = {}
+        for q in data.queries:
+            cids = predictions[q.query_id][:rcfg.top_c]
+            ref_scores = None
+            if g_norm_cpu is not None:
+                r_idxs = [g_id2idx[r] for r in q.reference_ids if r in g_id2idx]
+                if r_idxs:
+                    r_mean = g_norm_cpu[r_idxs].mean(dim=0)
+                    r_mean = r_mean / (r_mean.norm() + 1e-6)
+                    ref_scores = [float(g_norm_cpu[g_id2idx[c]] @ r_mean) if c in g_id2idx else 0.0 for c in cids]
+            fused[q.query_id] = fuse_and_rerank(
+                cids,
                 scores_map[q.query_id][:rcfg.top_c],
                 logits_map[q.query_id],
                 alpha=args.alpha,
@@ -228,9 +260,10 @@ def main():
                 t1=args.t1,
                 t2=args.t2,
                 scores_are_logits=True,
+                ref_scores=ref_scores,
+                ref_weight=args.ref_weight,
             )
-            for q in data.queries
-        }
+        predictions = fused
 
     if args.cirr_val_root:
         s2_metrics = evaluate_predictions(predictions, data.queries, ks=(1, 5, 10, 25, 50))

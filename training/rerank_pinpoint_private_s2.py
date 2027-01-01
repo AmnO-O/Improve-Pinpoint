@@ -193,23 +193,28 @@ def postprocess_pinpoint_mutual_knn(
 
 
 def _compute_s1_top_k(queries: list[Query], q_emb: torch.Tensor, g_ids: list[str], g_emb: torch.Tensor,
-                      failed_g: set[str], k: int = 100, device: str = "cuda:0"):
-    g_id2idx = {gid: i for i, gid in enumerate(g_ids)}
-    failed_idx = [g_id2idx[f] for f in failed_g if f in g_id2idx]
+                      failed_g: set[str], k: int = 100, device: str = "cuda:0",
+                      slerp_alpha: float | None = None, neg_embs: dict[int, torch.Tensor] | None = None,
+                      neg_weight: float = 0.15):
+    g_norm_cpu, g_id2idx, bad_cpu = _normalize_gallery(g_ids, g_emb, failed_g)
 
     use_dtype = torch.float16 if str(device).startswith("cuda") else torch.float32
-    g_dev = g_emb.to(device=device, dtype=use_dtype)
-    g_norms = g_dev.norm(dim=-1, keepdim=True)
-    bad_mask = g_norms.squeeze(-1) < 1e-6
-    g_dev = g_dev / (g_norms + 1e-6)
-    if failed_idx:
-        bad_mask[failed_idx] = True
+    g_dev = g_norm_cpu.to(device=device, dtype=use_dtype)
+    bad_mask = bad_cpu.to(device=device)
     has_bad = bool(bad_mask.any())
-    if has_bad:
-        g_dev[bad_mask] = 0.0
 
     q_norm = q_emb.float()
-    q_norm = (q_norm / (q_norm.norm(dim=-1, keepdim=True) + 1e-6)).to(use_dtype)
+    q_norm = q_norm / (q_norm.norm(dim=-1, keepdim=True) + 1e-6)
+    if slerp_alpha is not None:
+        q_anchored = []
+        for qi, q in enumerate(queries):
+            rq = _ref_mean_emb(q.reference_ids, g_norm_cpu, g_id2idx, bad_cpu)
+            if rq is not None:
+                q_anchored.append(slerp_embeddings(rq.unsqueeze(0), q_norm[qi:qi + 1], float(slerp_alpha)).squeeze(0))
+            else:
+                q_anchored.append(q_norm[qi])
+        q_norm = torch.stack(q_anchored, dim=0)
+    q_norm = q_norm.to(use_dtype)
 
     preds, scores = {}, {}
     bs = 512
@@ -217,6 +222,14 @@ def _compute_s1_top_k(queries: list[Query], q_emb: torch.Tensor, g_ids: list[str
         batch_q = queries[start:start + bs]
         qb = q_norm[start:start + bs].to(device)
         sim = torch.matmul(qb, g_dev.T).float()
+        if neg_embs and float(neg_weight) > 0.0:
+            neg_local = [(bi, start + bi) for bi in range(len(batch_q)) if (start + bi) in neg_embs]
+            if neg_local:
+                neg_mat = torch.stack([neg_embs[gi].float() for _, gi in neg_local], dim=0)
+                neg_mat = (neg_mat / (neg_mat.norm(dim=-1, keepdim=True) + 1e-6)).to(device=device, dtype=use_dtype)
+                neg_pen = float(neg_weight) * torch.clamp(torch.matmul(neg_mat, g_dev.T).float(), min=0.0)
+                for row_i, (bi, _) in enumerate(neg_local):
+                    sim[bi] = sim[bi] - neg_pen[row_i]
         if has_bad:
             sim[:, bad_mask] = -1e9
         for bi, q in enumerate(batch_q):
@@ -364,7 +377,10 @@ def main():
 
     t0 = time.perf_counter()
     s1_device = "cuda:0" if torch.cuda.is_available() else "cpu"
-    s1_preds, s1_scores = _compute_s1_top_k(queries, q_emb, g_ids, g_emb, failed_g, k=100, device=s1_device)
+    s1_preds, s1_scores = _compute_s1_top_k(
+        queries, q_emb, g_ids, g_emb, failed_g, k=100, device=s1_device,
+        slerp_alpha=args.slerp_alpha, neg_embs=neg_embs, neg_weight=args.neg_weight,
+    )
     print(f"Computed Stage 1 Top-100 in {time.perf_counter()-t0:.1f}s", flush=True)
 
     out_file = Path(args.out_file)

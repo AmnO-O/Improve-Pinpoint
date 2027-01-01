@@ -124,7 +124,7 @@ def _worker(rank: int, world_size: int, model_name: str, lora_adapter: str | Non
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", required=True)
-    ap.add_argument("--model-name", default="Alibaba-NLP/core-emb-2b")
+    ap.add_argument("--model-name", default="Qwen/Qwen3-VL-Embedding-2B")
     ap.add_argument("--lora-adapter", default=None)
     ap.add_argument("--shard-idx", type=int, default=0)
     ap.add_argument("--num-shards", type=int, default=2)
