@@ -129,6 +129,8 @@ def main():
         cached = torch.load(cache_path, map_location="cpu", weights_only=True)
         predictions, scores_map, s1_params = cached["preds"], cached["scores"], cached.get("stage1_params", 2127532032)
         g_ids, g_emb = cached.get("g_ids"), cached.get("g_emb")
+        if args.slerp_alpha is not None and cached.get("slerp_alpha") != args.slerp_alpha:
+            print(f"WARNING: --slerp-alpha={args.slerp_alpha} ignored because Stage 1 cache {cache_path} was precomputed with slerp_alpha={cached.get('slerp_alpha')}", flush=True)
         g_sample = next(iter(data.gallery))
         g_prefix = g_sample.rsplit(":", 1)[0] + ":" if ":" in g_sample else ""
         q_sample = data.queries[0].query_id
@@ -198,7 +200,7 @@ def main():
         scores_map = {q.query_id: s for q, s in zip(data.queries, ranked_scores)}
         if cache_path:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
-            torch.save({"preds": predictions, "scores": scores_map, "stage1_params": s1_params, "g_ids": g_ids, "g_emb": g_emb.cpu()}, cache_path)
+            torch.save({"preds": predictions, "scores": scores_map, "stage1_params": s1_params, "g_ids": g_ids, "g_emb": g_emb.cpu(), "slerp_alpha": args.slerp_alpha}, cache_path)
 
     s1_metrics = evaluate_predictions(predictions, data.queries, ks=(1, 5, 10, 25, 50)) if args.cirr_val_root else None
     s2_params, rerank_secs = 0, 0.0
